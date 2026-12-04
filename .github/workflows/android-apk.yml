@@ -1,0 +1,64 @@
+name: Android ARM64 APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/android-apk.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      JOBS: 4
+      REX_SDK_SRC: ${{ runner.temp }}/rexglue-sdk
+      REX_SDK_BUILD: ${{ runner.temp }}/rex-android-build
+      REX_HOST: ${{ runner.temp }}/rex-host
+      REX_ANDROID: ${{ runner.temp }}/rex-android
+      REALSTEEL_ANDROID_BUILD_ROOT: ${{ runner.temp }}/realsteel
+      APK_KEYSTORE: ${{ runner.temp }}/debug.keystore
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build cmake rsync pkg-config libvulkan-dev libx11-dev libxext-dev libxrandr-dev libxi-dev libxcb1-dev libx11-xcb-dev libwayland-dev libxkbcommon-dev libgtk-3-dev libasound2-dev libpulse-dev liburing-dev
+          sdkmanager 'ndk;29.0.14206865' 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Assemble game build inputs
+        run: |
+          mkdir -p work/game/pac work/tu
+          for input in default.xex default.xexp pac/_startup.pac; do
+            cat ci-inputs/"$input".part[0-9][0-9] > work/game/"$input"
+          done
+          sha256sum --check ci-inputs/checksums.sha256
+      - name: Build host and Android ReXGlue
+        run: |
+          bash android/build_sdk.sh
+          cmake -S "$REX_SDK_SRC" -B "$RUNNER_TEMP/rex-host-build" -G Ninja \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release \
+            -DREXGLUE_ENABLE_TRACY=OFF -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_PERF_COUNTERS=OFF
+          cmake --build "$RUNNER_TEMP/rex-host-build" --parallel "$JOBS"
+          cmake --install "$RUNNER_TEMP/rex-host-build" --prefix "$REX_HOST"
+      - name: Build shaders and APK
+        run: |
+          python3 tools/shaders/setup_xenosrecomp.py
+          python3 tools/shaders/build_shader_cache.py --game work/game \
+            --xenosrecomp thirdparty/XenosRecomp/build/XenosRecomp/XenosRecomp \
+            --out generated/shader_cache.cpp
+          bash android/build_android.sh
+          export SDL_JAVA="$REX_SDK_SRC/thirdparty/sdl3/android-project/app/src/main/java"
+          bash android/build_apk.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ReCompiledSteel-android-arm64
+          path: release/ReCompiledSteel-android-arm64-*.apk
+          if-no-files-found: error
