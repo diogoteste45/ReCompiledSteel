@@ -613,7 +613,13 @@ class Backend {
                                   : 0.0f;
   }
   void DrawListOnce() { draw_list_once_ = true; }
+  void SetGpuMeter(bool enabled) {
+    gpu_meter_ = enabled;
+    if (!enabled) gpu_frame_ms_ = -1.0;
+  }
+  double GpuFrameMs() const { return gpu_frame_ms_; }
   void ProfileGpu(uint32_t frames) {
+    gpu_profiling_ = frames != 0;
     gpu_profile_frames_ = frames;
     gpu_profile_done_ = 0;
     gpu_pass_sum_.clear();
@@ -651,6 +657,10 @@ class Backend {
   VkPhysicalDevice phys_ = VK_NULL_HANDLE;
   VkDevice device_ = VK_NULL_HANDLE;
   uint32_t queue_family_ = 0;
+  uint32_t gpu_timestamp_bits_ = 0;
+  bool gpu_meter_ = false;
+  bool gpu_profiling_ = false;
+  double gpu_frame_ms_ = -1.0;
   VkQueue queue_ = VK_NULL_HANDLE;
   VkCommandPool pool_ = VK_NULL_HANDLE;
   VkCommandBuffer cmd_ = VK_NULL_HANDLE;
@@ -1301,6 +1311,7 @@ bool Backend::InitVulkan(bool validation) {
     }
 #endif
     queue_family_ = i;
+    gpu_timestamp_bits_ = families[i].timestampValidBits;
     break;
   }
 
@@ -2757,7 +2768,7 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
   }
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   VK_CHECK(vkBeginCommandBuffer(cmd_, &begin));
-  if (gpu_profile_frames_ > 0) {
+  if ((gpu_meter_ || gpu_profile_frames_ > 0) && gpu_timestamp_bits_ != 0) {
     if (gpu_pool_[slot_] == VK_NULL_HANDLE) {
       VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
       qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -2767,11 +2778,13 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
       vkGetPhysicalDeviceProperties(phys_, &props);
       gpu_ms_per_tick_ = double(props.limits.timestampPeriod) / 1e6;
     }
-    --gpu_profile_frames_;
+    if (gpu_profile_frames_ > 0) --gpu_profile_frames_;
+    if (gpu_pool_[slot_] != VK_NULL_HANDLE) {
     vkCmdResetQueryPool(cmd_, gpu_pool_[slot_], 0, kGpuQueries);
     gpu_used_[slot_] = 0;
     gpu_info_[slot_].clear();
     GpuStamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    }
   }
   if (heap_reset) UploadFallbacks();
   // Picture shapes other than 16:9: frames that render the 3D scene (they
@@ -4905,7 +4918,12 @@ void Backend::GpuCollect() {
                             sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
     return;
   }
-  const auto ms = [&](uint32_t a, uint32_t b) { return double(t[b] - t[a]) * gpu_ms_per_tick_; };
+  const uint64_t mask = UINT64_MAX >> (64 - gpu_timestamp_bits_);
+  const auto ms = [&](uint32_t a, uint32_t b) {
+    return double((t[b] - t[a]) & mask) * gpu_ms_per_tick_;
+  };
+  if (gpu_meter_) gpu_frame_ms_ = ms(0, n - 1);
+  if (!gpu_profiling_) return;
   const std::vector<GpuPassInfo>& info = gpu_info_[slot_];
   const uint32_t passes = std::min<uint32_t>(uint32_t(info.size()), (n - 2) / 2);
   double inside = 0.0;
@@ -4922,6 +4940,7 @@ void Backend::GpuCollect() {
   // Report once the run is over (a frame still in the other slot afterwards
   // is collected but not reported on its own).
   if (++gpu_profile_done_ < 60 || gpu_profile_frames_ != 0) return;
+  gpu_profiling_ = false;
   const double frames = double(gpu_profile_done_);
   std::vector<std::pair<double, uint32_t>> order;
   for (const auto& [p, sum] : gpu_pass_sum_) order.push_back({sum.first / frames, p});
@@ -6281,6 +6300,8 @@ bool GpuMemoryUse(uint64_t* used, uint64_t* budget) {
   *budget = b;
   return b != 0;
 }
+void Renderer::SetGpuMeter(bool enabled) { AsBackend(backend_)->SetGpuMeter(enabled); }
+double Renderer::GpuFrameMs() const { return AsBackend(backend_)->GpuFrameMs(); }
 void Renderer::ProfileGpu(uint32_t frames) { AsBackend(backend_)->ProfileGpu(frames); }
 void Renderer::LastReadbackSize(uint32_t& width, uint32_t& height) const {
   AsBackend(backend_)->LastReadbackSize(width, height);

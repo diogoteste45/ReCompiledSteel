@@ -678,6 +678,8 @@ void WorkerMain() {
       continue;
     }
 #endif
+    realsteel::overlay::SetGpuFrameMs(renderer->GpuFrameMs());
+    renderer->SetGpuMeter(realsteel::overlay::GpuMeterEnabled());
     const bool rendered =
         renderer->Render(frame, rgba, /*want_rgba=*/dump_this || shot_this || record_left > 0);
     if (record_left > 0 && rendered && !rgba.empty()) {

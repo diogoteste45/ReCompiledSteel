@@ -31,6 +31,9 @@ class Renderer;
 
 namespace realsteel::overlay {
 
+bool GpuMeterEnabled();
+void SetGpuFrameMs(double ms);
+
 // Applies realsteel_settings.cfg (values given on the command line win). Call
 // before the window and the runtime are created.
 void LoadSavedSettings();
