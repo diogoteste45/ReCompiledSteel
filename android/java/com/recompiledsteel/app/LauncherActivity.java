@@ -25,7 +25,6 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
-import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -132,21 +131,16 @@ public class LauncherActivity extends Activity {
         message.setPadding(0, dp(8), 0, dp(4));
         body.addView(message);
 
-        // One row of buttons; it scrolls sideways on a narrow screen.
         LinearLayout buttons = new LinearLayout(this);
-        buttons.setOrientation(LinearLayout.HORIZONTAL);
-        buttons.setGravity(Gravity.START);
+        buttons.setOrientation(LinearLayout.VERTICAL);
         buttons.setPadding(0, dp(6), 0, dp(6));
-        HorizontalScrollView buttonScroll = new HorizontalScrollView(this);
-        buttonScroll.setHorizontalScrollBarEnabled(false);
-        buttonScroll.addView(buttons);
-        body.addView(buttonScroll);
+        body.addView(buttons);
         // "Allow file access" leads while it is needed (it hides once given).
         access = addButton(buttons, "Allow file access", true, v -> askFileAccess());
         start = addButton(buttons, "Start", true, v -> startGame());
         install = addButton(buttons, "Install game files", false, v -> pickFolder());
         fighters = addButton(buttons, "Import fighters", false, v -> pickFightersFolder());
-        addButton(buttons, "Graphics driver", false, v -> driverMenu());
+        addButton(buttons, "Graphics settings", false, v -> graphicsMenu());
         addButton(buttons, "Save diagnostics", false, v -> {
             File saved = RunState.saveDiagnostics(this, "diagnostics");
             crashNote = saved != null ? "Diagnostics saved: " + saved.getAbsolutePath()
@@ -211,8 +205,8 @@ public class LauncherActivity extends Activity {
         button.setFocusable(true);
         button.setOnClickListener(listener);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        params.rightMargin = dp(10);
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.bottomMargin = dp(8);
         row.addView(button, params);
         return button;
     }
@@ -467,6 +461,65 @@ public class LauncherActivity extends Activity {
         + "your choice to use it, not ReCompiled Steel. Please check problems with the system "
         + "driver before reporting them.\n\n"
         + "You can switch back to the system driver here at any time.";
+
+    private void graphicsMenu() {
+        String[] labels = {"Graphics driver", "Internal resolution", "Anti-aliasing",
+                "Texture filtering", "V-sync", "Show FPS"};
+        new AlertDialog.Builder(this).setTitle("Graphics settings")
+                .setItems(labels, (dialog, index) -> {
+                    switch (index) {
+                        case 0: driverMenu(); break;
+                        case 1: graphicsChoice(labels[index], "realsteel_native_resolution",
+                                new String[]{"640x360", "854x480", "960x540", "1280x720",
+                                        "1600x900", "1920x1080", "2560x1440", "3840x2160", "5120x2880"}); break;
+                        case 2: graphicsChoice(labels[index], "realsteel_native_aa",
+                                new String[]{"msaa", "msaa_fxaa", "fxaa", "off"}); break;
+                        case 3: graphicsChoice(labels[index], "realsteel_native_anisotropy",
+                                new String[]{"1", "2", "4", "8", "16"}); break;
+                        case 4: graphicsChoice(labels[index], "realsteel_native_vsync",
+                                new String[]{"auto", "on", "off"}); break;
+                        case 5: graphicsChoice(labels[index], "realsteel_show_fps",
+                                new String[]{"false", "true"}); break;
+                    }
+                }).setNegativeButton("Close", null).show();
+    }
+
+    private void graphicsChoice(String title, String key, String[] values) {
+        android.util.AtomicFile file = new android.util.AtomicFile(
+                new File(RunState.dataRoot(), "realsteel_settings.cfg"));
+        String content;
+        try {
+            content = file.getBaseFile().exists()
+                    ? new String(file.readFully(), java.nio.charset.StandardCharsets.UTF_8) : "";
+        } catch (java.io.IOException error) {
+            android.widget.Toast.makeText(this, "Could not read graphics settings", 0).show();
+            return;
+        }
+        String prefix = key + "=";
+        int selected = -1;
+        StringBuilder preserved = new StringBuilder();
+        for (String line : content.split("\r?\n")) {
+            if (line.startsWith(prefix)) {
+                selected = java.util.Arrays.asList(values).indexOf(line.substring(prefix.length()));
+            } else if (!line.isEmpty()) {
+                preserved.append(line).append('\n');
+            }
+        }
+        new AlertDialog.Builder(this).setTitle(title)
+                .setSingleChoiceItems(values, selected, (dialog, index) -> {
+                    java.io.FileOutputStream output = null;
+                    try {
+                        output = file.startWrite();
+                        output.write((preserved.toString() + prefix + values[index] + "\n")
+                                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        file.finishWrite(output);
+                        dialog.dismiss();
+                    } catch (java.io.IOException error) {
+                        file.failWrite(output);
+                        android.widget.Toast.makeText(this, "Could not save graphics settings", 0).show();
+                    }
+                }).setNegativeButton("Cancel", null).show();
+    }
 
     private void driverMenu() {
         boolean custom = GpuDriver.selected(this) != null;
