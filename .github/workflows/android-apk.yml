@@ -14,15 +14,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      JOBS: 4
-      REX_SDK_SRC: ${{ runner.temp }}/rexglue-sdk
-      REX_SDK_BUILD: ${{ runner.temp }}/rex-android-build
-      REX_HOST: ${{ runner.temp }}/rex-host
-      REX_ANDROID: ${{ runner.temp }}/rex-android
-      REALSTEEL_ANDROID_BUILD_ROOT: ${{ runner.temp }}/realsteel
-      APK_KEYSTORE: ${{ runner.temp }}/debug.keystore
+      JOBS: '4'
     steps:
       - uses: actions/checkout@v4
+      - name: Set build paths
+        run: |
+          {
+            echo "REX_SDK_SRC=$RUNNER_TEMP/rexglue-sdk"
+            echo "REX_SDK_BUILD=$RUNNER_TEMP/rex-android-build"
+            echo "REX_HOST=$RUNNER_TEMP/rex-host"
+            echo "REX_ANDROID=$RUNNER_TEMP/rex-android"
+            echo "REALSTEEL_ANDROID_BUILD_ROOT=$RUNNER_TEMP/realsteel"
+            echo "APK_KEYSTORE=$RUNNER_TEMP/debug.keystore"
+          } >> "$GITHUB_ENV"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
