@@ -35,7 +35,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang ninja-build cmake rsync pkg-config libvulkan-dev libx11-dev libxext-dev libxrandr-dev libxi-dev libxcb1-dev libx11-xcb-dev libwayland-dev libxkbcommon-dev libgtk-3-dev libasound2-dev libpulse-dev liburing-dev
+          sudo apt-get install -y clang ninja-build cmake rsync pkg-config libvulkan-dev libx11-dev libxext-dev libxrandr-dev libxss-dev libxfixes-dev libxcursor-dev libxinerama-dev libxtst-dev libxrender-dev libxi-dev libxcb1-dev libx11-xcb-dev libwayland-dev libxkbcommon-dev libgtk-3-dev libasound2-dev libpulse-dev liburing-dev
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           if [[ ! -x "$sdkmanager" ]]; then sdkmanager="$(command -v sdkmanager)"; fi
           (yes || true) | "$sdkmanager" --licenses >/dev/null
