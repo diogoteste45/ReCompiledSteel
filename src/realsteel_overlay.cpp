@@ -1,3 +1,4 @@
+#include <ctime>
 #include "realsteel_overlay.h"
 #include "realsteel_framerate.h"
 
@@ -63,6 +64,7 @@ REXCVAR_DEFINE_BOOL(realsteel_robot_lab, false, "Real Steel",
                     "Development: the Debug tab (robot lab: live stats of full robots)");
 REXCVAR_DEFINE_BOOL(realsteel_mute_background, true, "Real Steel",
                     "Mute the game while its window is not focused");
+REXCVAR_DEFINE_BOOL(realsteel_show_cpu, false, "Real Steel", "Show game process CPU usage");
 REXCVAR_DEFINE_BOOL(realsteel_show_memory, false, "Real Steel",
                     "Show the game's memory use, the device's free memory and "
                     "graphics memory next to the frame rate counter");
@@ -188,6 +190,8 @@ const std::vector<Setting>& Settings() {
        "picture. Raise it if HDR looks dim.", {}, 80.0f, 400.0f},
       {"Display", "Show frame rate", "realsteel_show_fps", Kind::kToggle, "false",
        "Frame rate counter in a corner of the screen."},
+      {"Display", "Show CPU usage", "realsteel_show_cpu", Kind::kToggle, "false",
+       "Game process CPU usage. 100% is one fully occupied core."},
       {"Display", "Show memory use", "realsteel_show_memory", Kind::kToggle, "false",
        "Memory the game uses, memory still free on the device, and graphics "
        "memory where the driver reports it. Shown with the frame rate counter."},
@@ -1034,6 +1038,9 @@ class FpsCounter : public rex::ui::ImGuiDialog {
  private:
   MemorySample mem_;
   std::chrono::steady_clock::time_point sampled_{};
+  std::chrono::steady_clock::time_point cpu_sampled_{};
+  std::clock_t cpu_ticks_ = 0;
+  double cpu_percent_ = -1.0;
 
  protected:
   void OnDraw(ImGuiIO& io) override {
@@ -1054,6 +1061,24 @@ class FpsCounter : public rex::ui::ImGuiDialog {
                          ImGuiWindowFlags_NoBringToFrontOnFocus |
                          ImGuiWindowFlags_AlwaysAutoResize)) {
       if (REXCVAR_GET(realsteel_show_fps)) ImGui::Text("%.0f fps", double(g_fps.load()));
+      if (REXCVAR_GET(realsteel_show_cpu)) {
+        const auto now = std::chrono::steady_clock::now();
+        const double elapsed = std::chrono::duration<double>(now - cpu_sampled_).count();
+        if (cpu_sampled_ == std::chrono::steady_clock::time_point{} || elapsed >= 1.0) {
+          const std::clock_t ticks = std::clock();
+          if (ticks != std::clock_t(-1)) {
+            if (cpu_sampled_ != std::chrono::steady_clock::time_point{} && ticks >= cpu_ticks_) {
+              cpu_percent_ = 100.0 * double(ticks - cpu_ticks_) / CLOCKS_PER_SEC / elapsed;
+            }
+            cpu_ticks_ = ticks;
+            cpu_sampled_ = now;
+          }
+        }
+        if (cpu_percent_ >= 0.0) ImGui::Text("CPU  %.0f%%", cpu_percent_);
+      } else {
+        cpu_sampled_ = {};
+        cpu_percent_ = -1.0;
+      }
       if (REXCVAR_GET(realsteel_show_memory)) {
         const auto now = std::chrono::steady_clock::now();
         if (now - sampled_ >= std::chrono::seconds(1)) {
@@ -1636,7 +1661,8 @@ void UiTick() {
     }
     if (g_mod_notice != nullptr && g_mod_notice->Done()) g_mod_notice.reset();
   }
-  const bool want_fps = REXCVAR_GET(realsteel_show_fps) || REXCVAR_GET(realsteel_show_memory);
+  const bool want_fps = REXCVAR_GET(realsteel_show_fps) || REXCVAR_GET(realsteel_show_memory)
+                        || REXCVAR_GET(realsteel_show_cpu);
   if (want_fps && g_fps_counter == nullptr) {
     g_fps_counter = std::make_unique<FpsCounter>(g_imgui.get());
   } else if (!want_fps && g_fps_counter != nullptr) {
