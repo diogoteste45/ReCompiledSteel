@@ -20,6 +20,7 @@ jobs:
       - name: Set build paths
         run: |
           {
+            echo "ANDROID_NDK=$ANDROID_HOME/ndk/29.0.14206865"
             echo "REX_SDK_SRC=$RUNNER_TEMP/rexglue-sdk"
             echo "REX_SDK_BUILD=$RUNNER_TEMP/rex-android-build"
             echo "REX_HOST=$RUNNER_TEMP/rex-host"
