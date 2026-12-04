@@ -64,6 +64,7 @@ REXCVAR_DEFINE_BOOL(realsteel_robot_lab, false, "Real Steel",
                     "Development: the Debug tab (robot lab: live stats of full robots)");
 REXCVAR_DEFINE_BOOL(realsteel_mute_background, true, "Real Steel",
                     "Mute the game while its window is not focused");
+REXCVAR_DEFINE_BOOL(realsteel_show_frametime, false, "Real Steel", "Show average frame interval");
 REXCVAR_DEFINE_BOOL(realsteel_show_gpu, false, "Real Steel", "Show GPU frame time");
 REXCVAR_DEFINE_BOOL(realsteel_show_cpu, false, "Real Steel", "Show game process CPU usage");
 REXCVAR_DEFINE_BOOL(realsteel_show_memory, false, "Real Steel",
@@ -191,6 +192,8 @@ const std::vector<Setting>& Settings() {
        "picture. Raise it if HDR looks dim.", {}, 80.0f, 400.0f},
       {"Display", "Show frame rate", "realsteel_show_fps", Kind::kToggle, "false",
        "Frame rate counter in a corner of the screen."},
+      {"Display", "Show frametime", "realsteel_show_frametime", Kind::kToggle, "false",
+       "Average interval between frames, in milliseconds."},
       {"Display", "Show GPU frame time", "realsteel_show_gpu", Kind::kToggle, "false",
        "Vulkan GPU time per frame. Requires timestamp support."},
       {"Display", "Show CPU usage", "realsteel_show_cpu", Kind::kToggle, "false",
@@ -1065,6 +1068,11 @@ class FpsCounter : public rex::ui::ImGuiDialog {
                          ImGuiWindowFlags_NoBringToFrontOnFocus |
                          ImGuiWindowFlags_AlwaysAutoResize)) {
       if (REXCVAR_GET(realsteel_show_fps)) ImGui::Text("%.0f fps", double(g_fps.load()));
+      if (REXCVAR_GET(realsteel_show_frametime)) {
+        const float fps = g_fps.load();
+        if (fps > 0.0f) ImGui::Text("Frame  %.2f ms", 1000.0 / fps);
+        else ImGui::TextUnformatted("Frame  -- ms");
+      }
       if (REXCVAR_GET(realsteel_show_gpu)) {
         const float ms = g_gpu_ms.load();
         if (ms >= 0.0f) ImGui::Text("GPU  %.2f ms", double(ms));
@@ -1671,7 +1679,8 @@ void UiTick() {
     if (g_mod_notice != nullptr && g_mod_notice->Done()) g_mod_notice.reset();
   }
   const bool want_fps = REXCVAR_GET(realsteel_show_fps) || REXCVAR_GET(realsteel_show_memory)
-                        || REXCVAR_GET(realsteel_show_cpu) || REXCVAR_GET(realsteel_show_gpu);
+                        || REXCVAR_GET(realsteel_show_cpu) || REXCVAR_GET(realsteel_show_gpu)
+                        || REXCVAR_GET(realsteel_show_frametime);
   if (want_fps && g_fps_counter == nullptr) {
     g_fps_counter = std::make_unique<FpsCounter>(g_imgui.get());
   } else if (!want_fps && g_fps_counter != nullptr) {
@@ -2335,6 +2344,9 @@ bool OnGuestPad(uint16_t buttons, int16_t thumb_lx, int16_t thumb_ly) {
   return false;
 }
 
+bool GpuMeterEnabled() { return REXCVAR_GET(realsteel_show_gpu); }
+void SetGpuFrameMs(double ms) { g_gpu_ms.store(float(ms)); }
+
 void Pump(rs::vk::Renderer& renderer, double fps) {
   g_fps.store(float(fps));
   {
@@ -2343,8 +2355,6 @@ void Pump(rs::vk::Renderer& renderer, double fps) {
       renderer.QueueOverlayTexture(std::move(op));
     }
 
-bool GpuMeterEnabled() { return REXCVAR_GET(realsteel_show_gpu); }
-void SetGpuFrameMs(double ms) { g_gpu_ms.store(float(ms)); }
     g_texture_ops.clear();
     if (g_frame_dirty) {
       renderer.SetOverlay(g_frame);
