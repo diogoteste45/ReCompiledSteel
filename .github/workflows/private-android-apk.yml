@@ -1,0 +1,45 @@
+name: Build private Android APK
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    if: ${{ github.event.repository.private }}
+    runs-on: [self-hosted, linux, x64, realsteel-build]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and package Android ARM64
+        shell: bash
+        env:
+          REALSTEEL_INPUTS: ${{ vars.REALSTEEL_INPUTS }}
+        run: |
+          set -euo pipefail
+          : "${REALSTEEL_INPUTS:?Set REALSTEEL_INPUTS to the runner's private input directory}"
+          : "${ANDROID_HOME:?Configure Android SDK on the runner}"
+          : "${REX_HOST:?Configure host ReXGlue SDK on the runner}"
+          : "${REX_ANDROID:?Configure Android ReXGlue SDK on the runner}"
+          : "${SDL_JAVA:?Configure SDL Java source path on the runner}"
+          : "${JAVA_HOME:?Configure JDK on the runner}"
+          for path in game/default.xex game/default.xexp game/pac/_startup.pac; do
+            test -s "$REALSTEEL_INPUTS/$path" || { echo "Missing input: $path"; exit 1; }
+          done
+          export REALSTEEL_ANDROID_BUILD_ROOT
+          REALSTEEL_ANDROID_BUILD_ROOT="$(mktemp -d "$RUNNER_TEMP/realsteel.XXXXXXXX")"
+          trap 'rm -rf -- "$REALSTEEL_ANDROID_BUILD_ROOT" work/game work/tu' EXIT
+          mkdir -p work/game work/tu
+          rsync -a "$REALSTEEL_INPUTS/game/" work/game/
+          if [[ -d "$REALSTEEL_INPUTS/tu" ]]; then
+            rsync -a "$REALSTEEL_INPUTS/tu/" work/tu/
+          fi
+          bash android/build_android.sh
+          bash android/build_apk.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ReCompiledSteel-android-arm64
+          path: release/ReCompiledSteel-android-arm64-*.apk
+          if-no-files-found: error
+          retention-days: 7
