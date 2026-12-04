@@ -172,7 +172,7 @@ const std::vector<Setting>& Settings() {
        {{"30", "30"}, {"60", "60"}, {"90", "90"}, {"120", "120"}}},
       {"Display", "Gamma", "realsteel_native_gamma", Kind::kSlider, "1.28",
        "Lower is brighter. 1.28 is the original look.", {}, 0.80f, 1.80f},
-      {"Display", "Sharpening", "realsteel_native_sharpen", Kind::kSlider, "0",
+      {"Upscaling", "Sharpening", "realsteel_native_sharpen", Kind::kSlider, "0",
        "Sharpens the final picture. 0 is off; useful when the internal "
        "resolution is below the screen's.", {}, 0.0f, 1.0f},
       {"Display", "HDR", "realsteel_native_hdr", Kind::kToggle, "false",
@@ -202,7 +202,7 @@ const std::vector<Setting>& Settings() {
        {{"Game (recommended)", "true"}, {"Android", "false"}}},
 #endif
       // ----------------------------------------------------------- Graphics
-      {"Graphics", "Internal resolution", "realsteel_native_resolution",
+      {"Upscaling", "Internal resolution", "realsteel_native_resolution",
        Kind::kChoice, "1280x720",
        "Resolution the game is rendered at before it is scaled to the screen "
        "(the height follows the aspect ratio). 720p is the native resolution "
