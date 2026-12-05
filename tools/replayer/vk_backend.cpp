@@ -3003,6 +3003,7 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
 
   VkPipeline bound_draw_pipeline = VK_NULL_HANDLE;
   VkDeviceSize shared_zero_stream = VkDeviceSize(-1);
+  VkDeviceSize bound_zero_stream = VkDeviceSize(-1);
   uint32_t pass_area_w = 0, pass_area_h = 0;  // the open pass's render area (guest px)
   auto set_viewport = [&]() {
     const float fx = float(out_w_) / float(kWidth);
@@ -3229,6 +3230,7 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
     if (gpu_profiling_ && gpu_used_[slot_] != 0) GpuStamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
     vkCmdBeginRendering(cmd_, &rendering);
     bound_draw_pipeline = VK_NULL_HANDLE;
+    bound_zero_stream = VkDeviceSize(-1);
     rendering_active = true;
     cur_rt->cleared_once = true;
     set_viewport();
@@ -4237,8 +4239,10 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
           if (zandatsu_optimizations_) shared_zero_stream = zero_at;
         }
       }
-      if (zero_at != VkDeviceSize(-1)) {
+      if (zero_at != VkDeviceSize(-1) &&
+          (!zandatsu_optimizations_ || zero_at != bound_zero_stream)) {
         vkCmdBindVertexBuffers(cmd_, 1, 1, &arena_, &zero_at);
+        bound_zero_stream = zero_at;
       }
     }
     if (index_count != 0) {

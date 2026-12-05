@@ -32,6 +32,10 @@
 #include <vector>
 
 #include <imgui.h>
+#include <SDL3/SDL.h>
+#include <array>
+#include <cstring>
+#include <string_view>
 #include <imgui_internal.h>  // ClearActiveID (touch scrolling)
 
 #ifdef _WIN32
@@ -304,6 +308,9 @@ const std::vector<Setting>& Settings() {
        "Size of the on-screen buttons and stick. 1 is the original size.", {}, 0.6f, 1.6f},
       {"Controls", "Touch controls opacity", "realsteel_touch_opacity", Kind::kSlider, "1",
        "How visible the on-screen controls are. 1 is the original look.", {}, 0.2f, 1.0f},
+      {"Controls", "Touch control skin", "realsteel_touch_skin", Kind::kChoice, "aco_ciano",
+       "Changes the appearance of the on-screen controls. Image assets for a skin pack are kept in the skins folder.",
+       {{"Default", "default"}, {"Aço ciano", "aco_ciano"}}},
       {"Controls", "Arrange touch controls", "", Kind::kAction, "ARRANGE",
        "Closes this page and shows the touch controls with outlines: drag them "
        "where you want them, then press DONE (RESET puts the original layout back).",
@@ -646,6 +653,33 @@ class RecordingDrawer : public rex::ui::ImmediateDrawer {
 rex::ui::Window* g_window = nullptr;
 rex::ui::WindowedAppContext* g_app_context = nullptr;
 std::unique_ptr<RecordingDrawer> g_drawer;
+std::map<std::string_view, std::array<std::unique_ptr<rex::ui::ImmediateTexture>, 2>> g_touch_textures;
+
+ImTextureID TouchTexture(const char* name, bool pressed) {
+  auto [entry, inserted] = g_touch_textures.try_emplace(name);
+  if (inserted) {
+    for (int state = 0; state < 2; ++state) {
+      const std::string path = std::string("skins/aco_ciano/") + name +
+                               (state ? "_lit.png" : ".png");
+      SDL_Surface* loaded = SDL_LoadPNG(path.c_str());
+      if (!loaded) continue;
+      SDL_Surface* rgba = SDL_ConvertSurface(loaded, SDL_PIXELFORMAT_RGBA32);
+      SDL_DestroySurface(loaded);
+      if (!rgba) continue;
+      const size_t row = size_t(rgba->w) * 4;
+      std::vector<uint8_t> pixels(row * rgba->h);
+      for (int y = 0; y < rgba->h; ++y) {
+        std::memcpy(pixels.data() + y * row,
+                    static_cast<const uint8_t*>(rgba->pixels) + y * rgba->pitch, row);
+      }
+      entry->second[state] = g_drawer->CreateTexture(
+          rgba->w, rgba->h, rex::ui::ImmediateTextureFilter::kLinear, false, pixels.data());
+      SDL_DestroySurface(rgba);
+    }
+  }
+  const auto& states = entry->second;
+  return reinterpret_cast<ImTextureID>(states[pressed && states[1] ? 1 : 0].get());
+}
 std::unique_ptr<rex::ui::ImGuiDrawer> g_imgui;
 ImFont* g_font = nullptr;
 
@@ -1016,7 +1050,7 @@ class TouchControls : public rex::ui::ImGuiDialog {
  protected:
   void OnDraw(ImGuiIO& io) override {
     realsteel::touch::Draw(ImGui::GetBackgroundDrawList(), g_font, io.DisplaySize.x,
-                           io.DisplaySize.y);
+                           io.DisplaySize.y, TouchTexture);
   }
 };
 std::unique_ptr<TouchControls> g_touch_controls;
@@ -1854,6 +1888,7 @@ void Shutdown() {
   g_mod_notice.reset();
   DropTextEntry();
   g_touch_controls.reset();
+  g_touch_textures.clear();
   g_achievements.reset();
   if (g_window != nullptr) g_window->RemoveInputListener(&g_key_listener);
   g_imgui.reset();

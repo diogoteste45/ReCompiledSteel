@@ -88,6 +88,7 @@ cp "$WORK/dex/classes.dex" "$WORK/pkg/"
 # Our licence and the third-party notices the libraries need, as on the PC.
 mkdir -p "$WORK/pkg/assets/licenses"
 cp "$SRC/LICENSE" "$WORK/pkg/assets/"
+cp -R "$SRC/skins" "$WORK/pkg/assets/"
 cp "$SRC/packaging/licenses/"* "$WORK/pkg/assets/licenses/"
 ls -la "$WORK/pkg/lib/arm64-v8a"
 

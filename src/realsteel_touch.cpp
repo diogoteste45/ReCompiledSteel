@@ -29,6 +29,8 @@ REXCVAR_DEFINE_DOUBLE(realsteel_touch_size, 1.0, "Real Steel",
                       "Touch controls size (0.6 - 1.6, 1 = original)");
 REXCVAR_DEFINE_DOUBLE(realsteel_touch_opacity, 1.0, "Real Steel",
                       "Touch controls opacity (0.2 - 1, 1 = original)");
+REXCVAR_DEFINE_STRING(realsteel_touch_skin, "aco_ciano", "Real Steel",
+                      "Touch control skin: default or a named skin pack");
 REXCVAR_DEFINE_STRING(realsteel_touch_layout, "", "Real Steel",
                       "Arranged touch controls: name:dx,dy,size,shape,degrees,RRGGBB,opacity;... "
                       "(offsets as fractions of the screen; set by Arrange touch controls)");
@@ -187,6 +189,21 @@ constexpr const char* kGroupTitles[kGroupCount] = {
     "STICK", "D-PAD", "LEFT LIGHT (X)", "RIGHT LIGHT (Y)", "LEFT HEAVY (A)", "RIGHT HEAVY (B)",
     "DODGE", "SWAY", "TECH", "BLOCK", "BACK", "START", "SETTINGS BUTTON"};
 constexpr const char* kShapeNames[4] = {"CIRCLE", "ROUNDED", "SQUARE", "KIDNEY"};
+struct SkinPalette {
+  uint32_t a = 0xFFFFFF, b = 0xFFFFFF, x = 0xFFFFFF, y = 0xFFFFFF;
+  uint32_t shoulder = 0xFFFFFF, system = 0xFFFFFF, pad = 0xFFFFFF;
+  ImU32 pressed = IM_COL32(90, 220, 225, 110);
+};
+SkinPalette CurrentSkin() {
+  const std::string skin = REXCVAR_GET(realsteel_touch_skin);
+  if (skin == "aco_ciano") {
+    // Palette derived from skins/aco_ciano. The PNGs remain in the pack for
+    // the image-backed renderer; this release still draws vector controls.
+    return {0x00B8C8, 0x00D9E8, 0x008FA3, 0x00C9D8, 0x007F92, 0x00AFC1,
+            0x00AFC1, IM_COL32(0, 235, 245, 175)};
+  }
+  return {};
+}
 GroupLayout g_layout[kGroupCount];
 std::string g_layout_text;  // the cvar text g_layout was parsed from
 std::atomic<bool> g_arranging{false};
@@ -298,6 +315,21 @@ void Layout(float w, float h) {
     const float e = Extent(k);
     k.x = std::max(e, std::min(w - e, k.x));
     k.y = std::max(e, std::min(h - e, k.y));
+  }
+  const SkinPalette skin = CurrentSkin();
+  if (REXCVAR_GET(realsteel_touch_skin) == "aco_ciano") {
+    g_controls[kBtnA].colour = skin.a;
+    g_controls[kBtnB].colour = skin.b;
+    g_controls[kBtnX].colour = skin.x;
+    g_controls[kBtnY].colour = skin.y;
+    g_controls[kBtnLB].colour = skin.shoulder;
+    g_controls[kBtnRB].colour = skin.shoulder;
+    g_controls[kBtnLT].colour = skin.shoulder;
+    g_controls[kBtnRT].colour = skin.shoulder;
+    g_controls[kBtnBack].colour = skin.system;
+    g_controls[kBtnStart].colour = skin.system;
+    g_controls[kBtnSettings].colour = skin.system;
+    for (int c = kPadUp; c <= kPadRight; ++c) g_controls[c].colour = skin.pad;
   }
 }
 
@@ -531,7 +563,8 @@ void Tick(float width, float height, bool page_open) {
   g_rt.store(g_pressed[kBtnRT] ? 255 : 0);
 }
 
-void Draw(ImDrawList* dl, ImFont* font, float width, float height) {
+void Draw(ImDrawList* dl, ImFont* font, float width, float height,
+          ImTextureID (*texture)(const char*, bool)) {
   if (!g_visible.load() || dl == nullptr) return;
   (void)width;
   const float s_all = std::max(0.6f, std::min(width, height) / 720.0f) * SizeScale();
@@ -540,7 +573,10 @@ void Draw(ImDrawList* dl, ImFont* font, float width, float height) {
   const float op = arranging ? 1.0f
                              : std::max(0.2f, std::min(1.0f, float(REXCVAR_GET(realsteel_touch_opacity))));
   auto alpha = [op](int a) { return int(float(a) * op + 0.5f); };
-  const ImU32 fill_on = IM_COL32(90, 220, 225, alpha(110));
+  const SkinPalette skin = CurrentSkin();
+  const ImU32 fill_on = skin.pressed == IM_COL32(90, 220, 225, 110)
+                            ? IM_COL32(90, 220, 225, alpha(110))
+                            : IM_COL32(0, 235, 245, alpha(175));
   const ImU32 edge_all = IM_COL32(90, 220, 225, 230);   // arrange mode's outline
   const ImU32 text_all = IM_COL32(255, 255, 255, alpha(200));
   {
@@ -554,9 +590,28 @@ void Draw(ImDrawList* dl, ImFont* font, float width, float height) {
                   IM_COL32(255, 255, 255, 150), caption);
     }
   }
+  const bool textured = !arranging && REXCVAR_GET(realsteel_touch_skin) == "aco_ciano";
+  constexpr const char* sprites[kRoleCount] = {
+      "touch_pad", "360_A", "360_B", "360_X", "360_Y", "360_LB", "360_RB", "360_LT",
+      "360_RT", "360_Back", "360_Start", "touch_menu", "touch_dpad_north",
+      "touch_dpad_south", "touch_dpad_west", "touch_dpad_east"};
+  const auto image = [&](const char* name, bool pressed, float x, float y, float radius) {
+    const ImTextureID id = texture(name, pressed);
+    if (!id) return false;
+    dl->AddImage(id, ImVec2(x - radius, y - radius), ImVec2(x + radius, y + radius),
+                 ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, alpha(255)));
+    return true;
+  };
   for (int c = 0; c < kRoleCount; ++c) {
     const Control& k = g_controls[c];
     if (k.r <= 0.0f) continue;
+    if (textured && image(sprites[c], g_pressed[c], k.x, k.y, k.r)) {
+      if (c == kStick) {
+        image("touch_nub", g_pressed[c], k.x + g_stick_x * k.r * 0.6f,
+              k.y + g_stick_y * k.r * 0.6f, k.r * 0.42f);
+      }
+      continue;
+    }
     const float s = s_all * k.scale;  // labels follow the group's size
     // The button's own colour and opacity (arrange mode); white at the
     // original opacity is the original look.

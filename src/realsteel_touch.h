@@ -10,6 +10,7 @@
 #pragma once
 
 #include <cstdint>
+#include <imgui.h>
 
 struct ImDrawList;
 struct ImFont;
@@ -24,7 +25,8 @@ namespace realsteel::touch {
 // the fingers (window size in pixels).
 void Tick(float width, float height, bool page_open);
 // UI thread, inside an ImGui frame: draws the controls.
-void Draw(ImDrawList* draw_list, ImFont* font, float width, float height);
+void Draw(ImDrawList* draw_list, ImFont* font, float width, float height,
+          ImTextureID (*texture)(const char*, bool));
 // The controls are on screen.
 bool Visible();
 // The device has a touch screen (pages widen their scrollbars).
