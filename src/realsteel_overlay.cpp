@@ -73,6 +73,7 @@ REXCVAR_DEFINE_BOOL(realsteel_show_memory, false, "Real Steel",
 REXCVAR_DEFINE_STRING(realsteel_fps_position, "top_left", "Real Steel",
                       "Where the frame rate counter sits: top_left, top_right, "
                       "bottom_left, bottom_right");
+REXCVAR_DEFINE_BOOL(realsteel_show_presented_fps, false, "Real Steel", "Show submitted presentation rate");
 REXCVAR_DEFINE_BOOL(realsteel_show_fps, false, "Real Steel",
                     "Show the native renderer's frame rate in the corner");
 REXCVAR_DEFINE_BOOL(realsteel_vibration, true, "Real Steel",
@@ -204,8 +205,10 @@ const std::vector<Setting>& Settings() {
       {"Display", "HDR paper white", "realsteel_native_hdr_paper", Kind::kSlider, "200",
        "How bright ordinary white is, in nits: menus, text and most of the "
        "picture. Raise it if HDR looks dim.", {}, 80.0f, 400.0f},
-      {"Display", "Show frame rate", "realsteel_show_fps", Kind::kToggle, "false",
+      {"Display", "Show original FPS", "realsteel_show_fps", Kind::kToggle, "false",
        "Frame rate counter in a corner of the screen."},
+      {"Display", "Show presented FPS", "realsteel_show_presented_fps", Kind::kToggle, "false",
+       "Frames sent to the Vulkan swapchain per second, including generated frames."},
       {"Display", "Show frametime", "realsteel_show_frametime", Kind::kToggle, "false",
        "Average interval between frames, in milliseconds."},
       {"Display", "Show GPU frame time", "realsteel_show_gpu", Kind::kToggle, "false",
@@ -648,6 +651,7 @@ void PollTextEntry();  // UI thread: closes a finished text box
 void TickTabStrip();   // UI thread: tabs over the game's OPTIONS panel
 void DropTextEntry();
 std::atomic<float> g_gpu_ms{-1.0f};
+std::atomic<float> g_presented_fps{0.0f};
 std::atomic<float> g_fps{0.0f};
 // Pad 0 as the game last read it (guest thread; see OnGuestPad). The SDK's
 // InputSystem is not thread-safe, so the overlay never polls it itself
@@ -1081,7 +1085,10 @@ class FpsCounter : public rex::ui::ImGuiDialog {
                          ImGuiWindowFlags_NoFocusOnAppearing |
                          ImGuiWindowFlags_NoBringToFrontOnFocus |
                          ImGuiWindowFlags_AlwaysAutoResize)) {
-      if (REXCVAR_GET(realsteel_show_fps)) ImGui::Text("%.0f fps", double(g_fps.load()));
+      if (REXCVAR_GET(realsteel_show_fps)) ImGui::Text("FPS original  %.0f", double(g_fps.load()));
+      if (REXCVAR_GET(realsteel_show_presented_fps)) {
+        ImGui::Text("FPS presented  %.0f", double(g_presented_fps.load()));
+      }
       if (REXCVAR_GET(realsteel_show_frametime)) {
         const float fps = g_fps.load();
         if (fps > 0.0f) ImGui::Text("Frame  %.2f ms", 1000.0 / fps);
@@ -1694,7 +1701,8 @@ void UiTick() {
   }
   const bool want_fps = REXCVAR_GET(realsteel_show_fps) || REXCVAR_GET(realsteel_show_memory)
                         || REXCVAR_GET(realsteel_show_cpu) || REXCVAR_GET(realsteel_show_gpu)
-                        || REXCVAR_GET(realsteel_show_frametime);
+                        || REXCVAR_GET(realsteel_show_frametime)
+                        || REXCVAR_GET(realsteel_show_presented_fps);
   if (want_fps && g_fps_counter == nullptr) {
     g_fps_counter = std::make_unique<FpsCounter>(g_imgui.get());
   } else if (!want_fps && g_fps_counter != nullptr) {
@@ -2363,6 +2371,7 @@ void SetGpuFrameMs(double ms) { g_gpu_ms.store(float(ms)); }
 
 void Pump(rs::vk::Renderer& renderer, double fps) {
   g_fps.store(float(fps));
+  g_presented_fps.store(float(renderer.PresentedFps()));
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     for (rs::vk::OverlayTextureOp& op : g_texture_ops) {

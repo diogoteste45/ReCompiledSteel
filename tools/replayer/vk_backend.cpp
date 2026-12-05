@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <deque>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -390,6 +391,7 @@ class Backend {
   bool PresentRealFrame(VkDescriptorSet picture, VkExtent2D source, bool upscaled,
                         float px, float py, float pw, float ph);
   bool QueuePresent(uint32_t index, VkSemaphore ready);
+  std::deque<std::chrono::steady_clock::time_point> present_stamps_;
   void PictureBarrier(VkImage image, VkImageLayout from, VkImageLayout to,
                       VkPipelineStageFlags2 source_stage, VkAccessFlags2 source_access,
                       VkPipelineStageFlags2 dest_stage, VkAccessFlags2 dest_access);
@@ -683,6 +685,13 @@ class Backend {
                                   : 0.0f;
   }
   void DrawListOnce() { draw_list_once_ = true; }
+  double PresentedFps() const {
+    using namespace std::chrono;
+    if (present_stamps_.size() < 2 ||
+        steady_clock::now() - present_stamps_.back() > milliseconds(500)) return 0.0;
+    const double span = duration<double>(present_stamps_.back() - present_stamps_.front()).count();
+    return span > 0.0 ? double(present_stamps_.size() - 1) / span : 0.0;
+  }
   void SetGpuMeter(bool enabled) {
     gpu_meter_ = enabled;
     if (!enabled) gpu_frame_ms_ = -1.0;
@@ -6015,6 +6024,14 @@ bool Backend::QueuePresent(uint32_t index, VkSemaphore ready) {
   if (result == VK_ERROR_OUT_OF_DATE_KHR || (result == VK_SUBOPTIMAL_KHR && kRebuildOnSuboptimal)) {
     swapchain_dirty_ = true;
   }
+  if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
+    const auto now = std::chrono::steady_clock::now();
+    present_stamps_.push_back(now);
+    while (present_stamps_.size() > 1 &&
+           now - present_stamps_.front() > std::chrono::milliseconds(500)) {
+      present_stamps_.pop_front();
+    }
+  }
   return result == VK_SUCCESS || (result == VK_SUBOPTIMAL_KHR && !swapchain_dirty_);
 }
 
@@ -6845,6 +6862,7 @@ void Backend::DrawOverlay() {
 }
 
 void Backend::DestroySwapchain() {
+  present_stamps_.clear();
   DestroyFramegenSemaphores();
   framegen_history_valid_ = false;
   framegen_previous_time_ = {};
@@ -6944,6 +6962,7 @@ bool GpuMemoryUse(uint64_t* used, uint64_t* budget) {
   *budget = b;
   return b != 0;
 }
+double Renderer::PresentedFps() const { return AsBackend(backend_)->PresentedFps(); }
 void Renderer::SetGpuMeter(bool enabled) { AsBackend(backend_)->SetGpuMeter(enabled); }
 double Renderer::GpuFrameMs() const { return AsBackend(backend_)->GpuFrameMs(); }
 void Renderer::ProfileGpu(uint32_t frames) { AsBackend(backend_)->ProfileGpu(frames); }

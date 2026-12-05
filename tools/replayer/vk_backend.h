@@ -301,6 +301,7 @@ class Renderer {
   void DrawListOnce();
   // Profiling: GPU time of every render pass over the next |frames| frames,
   // printed (heaviest first) once they are done.
+  double PresentedFps() const;
   void SetGpuMeter(bool enabled);
   double GpuFrameMs() const;
   void ProfileGpu(uint32_t frames);
