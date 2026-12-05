@@ -35,7 +35,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang ninja-build cmake rsync pkg-config libvulkan-dev libx11-dev libxext-dev libxrandr-dev libxss-dev libxfixes-dev libxcursor-dev libxinerama-dev libxtst-dev libxrender-dev libxi-dev libxcb1-dev libx11-xcb-dev libwayland-dev libxkbcommon-dev libgtk-3-dev libasound2-dev libpulse-dev liburing-dev
+          sudo apt-get install -y clang-20 ninja-build cmake rsync pkg-config libvulkan-dev libx11-dev libxext-dev libxrandr-dev libxss-dev libxfixes-dev libxcursor-dev libxinerama-dev libxtst-dev libxrender-dev libxi-dev libxcb1-dev libx11-xcb-dev libwayland-dev libxkbcommon-dev libgtk-3-dev libasound2-dev libpulse-dev liburing-dev
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           if [[ ! -x "$sdkmanager" ]]; then sdkmanager="$(command -v sdkmanager)"; fi
           (yes || true) | "$sdkmanager" --licenses >/dev/null
@@ -51,7 +51,7 @@ jobs:
         run: |
           bash android/build_sdk.sh
           cmake -S "$REX_SDK_SRC" -B "$RUNNER_TEMP/rex-host-build" -G Ninja \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_COMPILER=clang++-20 -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_FLAGS=-march=x86-64-v2 -DCMAKE_CXX_FLAGS=-march=x86-64-v2 \
             -DREXGLUE_ENABLE_TRACY=OFF -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_PERF_COUNTERS=OFF
           cmake --build "$RUNNER_TEMP/rex-host-build" --parallel "$JOBS"
