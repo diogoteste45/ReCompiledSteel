@@ -173,6 +173,7 @@ struct PipelineKey {
   uint32_t alpha_test = 0;    // 1 = enabled (func GE/GT)
   uint32_t cull = 0;          // PA_SU_SC_MODE_CNTL bits 0-2
   uint32_t samples = 1;       // rasterization samples (v14: RB_SURFACE_INFO msaa)
+  bool operator==(const PipelineKey&) const = default;
   bool operator<(const PipelineKey& o) const {
     return std::memcmp(this, &o, sizeof(o)) < 0;
   }
@@ -284,6 +285,8 @@ class Backend {
   // index in that heap.
   uint32_t UploadDecoded(uint32_t phys, const DecodedTexture& tex);
   void EnsureCubeFallback();               // cube heap index 0 = white
+  PipelineKey recent_pipeline_key_{};
+  VkPipeline recent_pipeline_ = VK_NULL_HANDLE;
   VkPipeline GetPipeline(const PipelineKey& key, const ShaderInfo* vs,
                          const ShaderInfo* ps);
   VkDeviceSize Alloc(VkDeviceSize bytes, VkDeviceSize align);
@@ -2245,8 +2248,15 @@ uint32_t Backend::UploadDecoded(uint32_t phys, const DecodedTexture& full) {
 
 VkPipeline Backend::GetPipeline(const PipelineKey& key, const ShaderInfo* vs,
                                 const ShaderInfo* ps) {
+  if (recent_pipeline_ != VK_NULL_HANDLE && key == recent_pipeline_key_) {
+    return recent_pipeline_;
+  }
   const auto it = pipelines_.find(key);
-  if (it != pipelines_.end()) return it->second;
+  if (it != pipelines_.end()) {
+    recent_pipeline_key_ = key;
+    recent_pipeline_ = it->second;
+    return recent_pipeline_;
+  }
   const auto t_pipe = std::chrono::steady_clock::now();
   struct PipeTimer {
     Backend* b;
@@ -2527,6 +2537,8 @@ VkPipeline Backend::GetPipeline(const PipelineKey& key, const ShaderInfo* vs,
     pipeline = VK_NULL_HANDLE;
   }
   pipelines_[key] = pipeline;
+  recent_pipeline_key_ = key;
+  recent_pipeline_ = pipeline;
   return pipeline;
 }
 
