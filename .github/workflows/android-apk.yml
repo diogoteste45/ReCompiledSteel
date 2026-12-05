@@ -52,6 +52,7 @@ jobs:
           bash android/build_sdk.sh
           cmake -S "$REX_SDK_SRC" -B "$RUNNER_TEMP/rex-host-build" -G Ninja \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS=-march=x86-64-v2 -DCMAKE_CXX_FLAGS=-march=x86-64-v2 \
             -DREXGLUE_ENABLE_TRACY=OFF -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_PERF_COUNTERS=OFF
           cmake --build "$RUNNER_TEMP/rex-host-build" --parallel "$JOBS"
           cmake --install "$RUNNER_TEMP/rex-host-build" --prefix "$REX_HOST"
