@@ -74,6 +74,8 @@ REXCVAR_DEFINE_DOUBLE(realsteel_native_gamma, 1.28, "Real Steel",
 REXCVAR_DEFINE_INT32(realsteel_native_scale, 1, "Real Steel",
                      "Internal resolution multiplier of the native renderer "
                      "(1 = 1280x720, 2 = 2560x1440, 3 = 3840x2160)");
+REXCVAR_DEFINE_STRING(realsteel_fsr_mode, "off", "Real Steel", "AMD FidelityFX Super Resolution 1.0 mode");
+REXCVAR_DEFINE_DOUBLE(realsteel_fsr_sharpness, 0.0, "Real Steel", "FSR 1.0 RCAS strength (0-1)");
 REXCVAR_DEFINE_STRING(realsteel_spatial_scale, "off", "Real Steel", "Spatial upscaling preset");
 REXCVAR_DEFINE_STRING(realsteel_native_resolution, "1280x720", "Real Steel",
                       "Internal resolution of the native renderer as WxH. Need "
@@ -655,6 +657,12 @@ void WorkerMain() {
     renderer->SetPostFx(AntiAliasing().fxaa, REXCVAR_GET(realsteel_native_hdr),
                         static_cast<float>(REXCVAR_GET(realsteel_native_hdr_peak)),
                         static_cast<float>(REXCVAR_GET(realsteel_native_hdr_paper)));
+    const std::string fsr = REXCVAR_GET(realsteel_fsr_mode);
+    float fsr_scale = 1.0f;
+    if (fsr == "quality") fsr_scale = 1.5f;
+    else if (fsr == "balanced") fsr_scale = 1.7f;
+    else if (fsr == "performance") fsr_scale = 2.0f;
+    renderer->SetFsr(fsr_scale, static_cast<float>(REXCVAR_GET(realsteel_fsr_sharpness)));
     renderer->SetLiveOptions(
         internal_w, internal_h, REXCVAR_GET(realsteel_native_stretch),
         static_cast<float>(REXCVAR_GET(realsteel_native_gamma)),

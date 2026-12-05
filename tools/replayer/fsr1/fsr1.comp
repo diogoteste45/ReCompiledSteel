@@ -1,0 +1,48 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D sourceImage;
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D targetImage;
+layout(push_constant) uniform Frame {
+    uvec2 outputSize;
+    float sharpness;
+} frame;
+
+#define A_GPU 1
+#define A_GLSL 1
+#include "ffx_a.h"
+#include "ffx_fsr1.h"
+
+#ifdef FSR_EASU_F
+AF4 FsrEasuRF(AF2 p) { return textureGather(sourceImage, p, 0); }
+AF4 FsrEasuGF(AF2 p) { return textureGather(sourceImage, p, 1); }
+AF4 FsrEasuBF(AF2 p) { return textureGather(sourceImage, p, 2); }
+#else
+AF4 FsrRcasLoadF(ASU2 p) {
+    return texelFetch(sourceImage, clamp(p, ivec2(0), ivec2(frame.outputSize) - 1), 0);
+}
+void FsrRcasInputF(inout AF1 r, inout AF1 g, inout AF1 b) {}
+#endif
+
+void main() {
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, frame.outputSize))) return;
+    vec3 color;
+#ifdef FSR_EASU_F
+    vec2 sourceSize = vec2(textureSize(sourceImage, 0));
+    uvec4 c0, c1, c2, c3;
+    FsrEasuCon(c0, c1, c2, c3, sourceSize.x, sourceSize.y,
+               sourceSize.x, sourceSize.y, float(frame.outputSize.x), float(frame.outputSize.y));
+    FsrEasuF(color, pixel, c0, c1, c2, c3);
+#else
+    if (frame.sharpness > 0.0) {
+        uvec4 constants;
+        FsrRcasCon(constants, (1.0 - frame.sharpness) * 4.0);
+        FsrRcasF(color.r, color.g, color.b, pixel, constants);
+    } else {
+        color = FsrRcasLoadF(ivec2(pixel)).rgb;
+    }
+#endif
+    imageStore(targetImage, ivec2(pixel), vec4(color, 1.0));
+}

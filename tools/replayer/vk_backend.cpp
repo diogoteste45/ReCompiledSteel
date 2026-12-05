@@ -1,5 +1,6 @@
 #include "vk_backend.h"
 #include "present_spv.h"
+#include "fsr1_spv.h"
 
 #include "shader_library.h"
 #include "texture_decode.h"
@@ -335,6 +336,30 @@ class Backend {
   VkFormat present_pipeline_format_ = VK_FORMAT_UNDEFINED;
   bool present_src_written_ = false;  // present_set_ points at present_src_
   bool EnsurePresentResources();
+  struct FsrImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+  };
+  VkPipelineLayout fsr_layout_ = VK_NULL_HANDLE;
+  VkDescriptorSetLayout fsr_dsl_ = VK_NULL_HANDLE;
+  VkDescriptorPool fsr_pool_ = VK_NULL_HANDLE;
+  VkDescriptorSet fsr_present_set_ = VK_NULL_HANDLE;
+  VkDescriptorSet fsr_sets_[2]{};
+  VkPipeline fsr_pipelines_[2]{};
+  FsrImage fsr_images_[2]{};
+  VkExtent2D fsr_extent_{};
+  float fsr_scale_ = 1.0f;
+  float fsr_sharpness_ = 0.0f;
+  bool fsr_compute_supported_ = false;
+  bool fsr_unavailable_ = false;
+  bool fsr_descriptors_dirty_ = true;
+  void PresentRect(float& x, float& y, float& width, float& height) const;
+  bool EnsureFsrPipelines();
+  bool EnsureFsrResources(VkExtent2D extent);
+  bool RunFsr(VkExtent2D extent);
+  void DestroyFsrImages();
+  void DestroyFsr();
   // UI overlay (see OverlayFrame in the header).
   struct OverlayTexture {
     VkImage image = VK_NULL_HANDLE;
@@ -594,6 +619,10 @@ class Backend {
       options_.half_textures = half_textures;
       texture_reload_ = true;  // the heap is rebuilt at the next frame
     }
+  }
+  void SetFsr(float scale, float sharpness) {
+    fsr_scale_ = scale;
+    fsr_sharpness_ = std::clamp(sharpness, 0.0f, 1.0f);
   }
   void SetQuality(bool msaa, uint32_t anisotropy, float sharpen) {
     options_.no_msaa = !msaa;
@@ -1312,6 +1341,7 @@ bool Backend::InitVulkan(bool validation) {
 #endif
     queue_family_ = i;
     gpu_timestamp_bits_ = families[i].timestampValidBits;
+    fsr_compute_supported_ = (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
     break;
   }
 
@@ -2711,7 +2741,28 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
   if (options_.anisotropy != sampler_anisotropy_) CreateTextureSampler();
   // Resolution scale changed (settings page): every scaled image goes; the
   // frame rebuilds what it uses.
-  const bool rescale = pending_w_ != out_w_ || pending_h_ != out_h_;
+  if (fsr_scale_ > 1.0f && !fsr_unavailable_ && !fsr_layout_ && swapchain_) {
+    if (!EnsureFsrPipelines()) {
+      DestroyFsr();
+      fsr_unavailable_ = true;
+      std::printf("[vk] FSR 1.0 unavailable on this Vulkan device\n");
+    }
+  }
+  float px, py, pw, ph;
+  PresentRect(px, py, pw, ph);
+  const VkExtent2D output{uint32_t(pw), uint32_t(ph)};
+  uint32_t render_w = pending_w_, render_h = pending_h_;
+  const bool fsr_requested = fsr_scale_ > 1.0f && !fsr_unavailable_ && swapchain_ &&
+                             output.width >= 640 && output.height >= 360;
+  if (fsr_requested) {
+    render_w = uint32_t(float(output.width) / fsr_scale_);
+    render_h = uint32_t(float(output.height) / fsr_scale_);
+    ClampInternal(render_w, render_h);
+  } else if (fsr_extent_.width != 0) {
+    WaitFlight();
+    DestroyFsrImages();
+  }
+  const bool rescale = render_w != out_w_ || render_h != out_h_;
   if (rescale) {
     vkDeviceWaitIdle(device_);
     for (auto& [key, rt] : rt_pool_) DestroyRt(rt);
@@ -2724,9 +2775,10 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
     present_src_mem_ = VK_NULL_HANDLE;
     DestroyDepthStage();
     std::printf("[vk] internal resolution %ux%u -> %ux%u\n", out_w_, out_h_,
-                pending_w_, pending_h_);
-    out_w_ = pending_w_;
-    out_h_ = pending_h_;
+                render_w, render_h);
+    out_w_ = render_w;
+    out_h_ = render_h;
+    fsr_descriptors_dirty_ = true;
   }
   const bool heap_reset = rescale || texture_reload_ || texture_count_ + 320 > kMaxTextures ||
                           cube_count_ + 16 > kMaxCubeTextures;
@@ -4601,6 +4653,7 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
     // Output (TRANSFER_SRC after the readback copy) -> present source.
     VkImageMemoryBarrier2 b0{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     b0.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    b0.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
     b0.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
     b0.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     b0.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -4622,6 +4675,7 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
     b1[0].srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
     b1[0].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     b1[0].dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    if (fsr_requested) b1[0].dstStageMask |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     b1[0].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
     b1[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     b1[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -4638,6 +4692,8 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
     dep.imageMemoryBarrierCount = 2;
     dep.pImageMemoryBarriers = b1;
     vkCmdPipelineBarrier2(cmd_, &dep);
+    const bool fsr_active = fsr_requested && SW(kWidth) <= output.width &&
+                            SH(kHeight) <= output.height && RunFsr(output);
 
     VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     att.imageView = sc_views_[present_index];
@@ -4650,23 +4706,6 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &att;
     vkCmdBeginRendering(cmd_, &ri);
-    // 16:9 picture centred in the window unless stretching was asked for.
-    float pw = float(sc_extent_.width), ph = float(sc_extent_.height);
-    float px = 0.0f, py = 0.0f;
-    if (!options_.present_stretch) {
-      const float want = options_.picture_aspect > 0.0f
-                             ? options_.picture_aspect
-                             : float(kWidth) / float(kHeight);
-      if (pw / ph > want) {
-        const float w2 = ph * want;
-        px = (pw - w2) * 0.5f;
-        pw = w2;
-      } else {
-        const float h2 = pw / want;
-        py = (ph - h2) * 0.5f;
-        ph = h2;
-      }
-    }
     const VkViewport pvp = MapViewport(px, py, pw, ph);
     VkRect2D psc = MapRect(0.0f, 0.0f, float(sc_extent_.width), float(sc_extent_.height));
     if (!options_.present_stretch && options_.picture_aspect > 0.0f &&
@@ -4680,8 +4719,9 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
     vkCmdSetViewport(cmd_, 0, 1, &pvp);
     vkCmdSetScissor(cmd_, 0, 1, &psc);
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, present_pipeline_);
+    const VkDescriptorSet picture = fsr_active ? fsr_present_set_ : present_set_;
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                            present_layout_, 0, 1, &present_set_, 0, nullptr);
+                            present_layout_, 0, 1, &picture, 0, nullptr);
     const float gamma = options_.output_gamma > 0.0f ? options_.output_gamma : 1.0f;
     struct {
       float gamma, sharpen, texel_x, texel_y;
@@ -4689,9 +4729,9 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
       float paper, peak;
       uint32_t fxaa;
     } present_pc{gamma,
-                 std::min(1.0f, std::max(0.0f, options_.sharpen)),
-                 1.0f / float(SW(kWidth)),
-                 1.0f / float(SH(kHeight)),
+                 fsr_active ? 0.0f : std::clamp(options_.sharpen, 0.0f, 1.0f),
+                 1.0f / float(fsr_active ? output.width : SW(kWidth)),
+                 1.0f / float(fsr_active ? output.height : SH(kHeight)),
                  hdr_mode_,
                  options_.hdr_paper_nits,
                  options_.hdr_peak_nits,
@@ -5040,6 +5080,7 @@ Backend::~Backend() {
     if (overlay_pipeline_) vkDestroyPipeline(device_, overlay_pipeline_, nullptr);
     if (overlay_layout_) vkDestroyPipelineLayout(device_, overlay_layout_, nullptr);
     if (overlay_pool_) vkDestroyDescriptorPool(device_, overlay_pool_, nullptr);
+    DestroyFsr();
     if (present_pipeline_) vkDestroyPipeline(device_, present_pipeline_, nullptr);
     if (present_layout_) vkDestroyPipelineLayout(device_, present_layout_, nullptr);
     if (present_pool_) vkDestroyDescriptorPool(device_, present_pool_, nullptr);
@@ -5725,6 +5766,219 @@ void Backend::RunAmbientOcclusion(RtEntry* rt) {
   vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 4, 1, &cset_, 0, nullptr);
 }
 
+void Backend::PresentRect(float& x, float& y, float& width, float& height) const {
+  x = y = 0.0f;
+  width = float(sc_extent_.width);
+  height = float(sc_extent_.height);
+  if (options_.present_stretch || width == 0.0f || height == 0.0f) return;
+  const float aspect = options_.picture_aspect > 0.0f
+                           ? options_.picture_aspect
+                           : float(kWidth) / float(kHeight);
+  if (width / height > aspect) {
+    const float fitted = height * aspect;
+    x = (width - fitted) * 0.5f;
+    width = fitted;
+  } else {
+    const float fitted = width / aspect;
+    y = (height - fitted) * 0.5f;
+    height = fitted;
+  }
+}
+
+bool Backend::EnsureFsrPipelines() {
+  if (!fsr_compute_supported_) return false;
+  VkFormatProperties format{};
+  vkGetPhysicalDeviceFormatProperties(phys_, VK_FORMAT_R8G8B8A8_UNORM, &format);
+  if (!(format.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) return false;
+
+  const VkDescriptorSetLayoutBinding bindings[] = {
+      {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+      {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+  };
+  VkDescriptorSetLayoutCreateInfo descriptor{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+  descriptor.bindingCount = 2;
+  descriptor.pBindings = bindings;
+  VK_CHECK(vkCreateDescriptorSetLayout(device_, &descriptor, nullptr, &fsr_dsl_));
+  const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, 12};
+  VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+  layout.setLayoutCount = 1;
+  layout.pSetLayouts = &fsr_dsl_;
+  layout.pushConstantRangeCount = 1;
+  layout.pPushConstantRanges = &push;
+  VK_CHECK(vkCreatePipelineLayout(device_, &layout, nullptr, &fsr_layout_));
+
+  const uint32_t* shaders[] = {kFsrEasuSpv, kFsrRcasSpv};
+  const size_t sizes[] = {sizeof(kFsrEasuSpv), sizeof(kFsrRcasSpv)};
+  for (uint32_t i = 0; i < 2; ++i) {
+    VkShaderModuleCreateInfo shader{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    shader.codeSize = sizes[i];
+    shader.pCode = shaders[i];
+    VkShaderModule module{};
+    VK_CHECK(vkCreateShaderModule(device_, &shader, nullptr, &module));
+    VkComputePipelineCreateInfo pipeline{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    pipeline.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    pipeline.stage.module = module;
+    pipeline.stage.pName = "main";
+    pipeline.layout = fsr_layout_;
+    const VkResult result = vkCreateComputePipelines(device_, pipeline_cache_, 1, &pipeline,
+                                                     nullptr, &fsr_pipelines_[i]);
+    vkDestroyShaderModule(device_, module, nullptr);
+    VK_CHECK(result);
+  }
+  return true;
+}
+
+bool Backend::EnsureFsrResources(VkExtent2D extent) {
+  if (!fsr_pool_) {
+    const VkDescriptorPoolSize sizes[] = {
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2},
+        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1},
+    };
+    VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pool.maxSets = 3;
+    pool.poolSizeCount = 4;
+    pool.pPoolSizes = sizes;
+    VK_CHECK(vkCreateDescriptorPool(device_, &pool, nullptr, &fsr_pool_));
+    const VkDescriptorSetLayout layouts[] = {fsr_dsl_, fsr_dsl_, present_dsl_};
+    VkDescriptorSet sets[3]{};
+    VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    alloc.descriptorPool = fsr_pool_;
+    alloc.descriptorSetCount = 3;
+    alloc.pSetLayouts = layouts;
+    VK_CHECK(vkAllocateDescriptorSets(device_, &alloc, sets));
+    fsr_sets_[0] = sets[0];
+    fsr_sets_[1] = sets[1];
+    fsr_present_set_ = sets[2];
+  }
+
+  if (extent.width != fsr_extent_.width || extent.height != fsr_extent_.height) {
+    WaitFlight();
+    DestroyFsrImages();
+    for (FsrImage& image : fsr_images_) {
+      if (!AllocImage(device_, phys_, extent.width, extent.height, VK_FORMAT_R8G8B8A8_UNORM,
+                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                      &image.image, &image.memory)) {
+        return false;
+      }
+      VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+      view.image = image.image;
+      view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      view.format = VK_FORMAT_R8G8B8A8_UNORM;
+      view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      VK_CHECK(vkCreateImageView(device_, &view, nullptr, &image.view));
+    }
+    fsr_extent_ = extent;
+  }
+
+  if (fsr_descriptors_dirty_) {
+    WaitFlight();
+    const VkDescriptorImageInfo images[] = {
+        {present_sampler_, present_src_view_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {VK_NULL_HANDLE, fsr_images_[0].view, VK_IMAGE_LAYOUT_GENERAL},
+        {present_sampler_, fsr_images_[0].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {VK_NULL_HANDLE, fsr_images_[1].view, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, fsr_images_[1].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {present_sampler_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
+    };
+    const VkDescriptorSet sets[] = {
+        fsr_sets_[0], fsr_sets_[0], fsr_sets_[1], fsr_sets_[1], fsr_present_set_, fsr_present_set_,
+    };
+    const VkDescriptorType types[] = {
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER,
+    };
+    VkWriteDescriptorSet writes[6]{};
+    for (uint32_t i = 0; i < 6; ++i) {
+      writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      writes[i].dstSet = sets[i];
+      writes[i].dstBinding = i % 2;
+      writes[i].descriptorCount = 1;
+      writes[i].descriptorType = types[i];
+      writes[i].pImageInfo = &images[i];
+    }
+    vkUpdateDescriptorSets(device_, 6, writes, 0, nullptr);
+    fsr_descriptors_dirty_ = false;
+  }
+  return true;
+}
+
+bool Backend::RunFsr(VkExtent2D extent) {
+  if (!EnsureFsrResources(extent)) {
+    WaitFlight();
+    DestroyFsr();
+    fsr_unavailable_ = true;
+    std::printf("[vk] FSR 1.0 resources could not be created; using normal presentation\n");
+    return false;
+  }
+
+  const auto transition = [&](VkImage image, VkImageLayout old_layout, VkImageLayout new_layout,
+                              VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
+                              VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
+    VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    barrier.srcStageMask = src_stage;
+    barrier.srcAccessMask = src_access;
+    barrier.dstStageMask = dst_stage;
+    barrier.dstAccessMask = dst_access;
+    barrier.oldLayout = old_layout;
+    barrier.newLayout = new_layout;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dependency.imageMemoryBarrierCount = 1;
+    dependency.pImageMemoryBarriers = &barrier;
+    vkCmdPipelineBarrier2(cmd_, &dependency);
+  };
+  const struct {
+    uint32_t width, height;
+    float sharpness;
+  } push{extent.width, extent.height, fsr_sharpness_};
+  static_assert(sizeof(push) == 12);
+  for (uint32_t i = 0; i < 2; ++i) {
+    transition(fsr_images_[i].image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+               VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_pipelines_[i]);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_layout_,
+                            0, 1, &fsr_sets_[i], 0, nullptr);
+    vkCmdPushConstants(cmd_, fsr_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    vkCmdDispatch(cmd_, (extent.width + 7) / 8, (extent.height + 7) / 8, 1);
+    transition(fsr_images_[i].image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+               i == 0 ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+               VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+  }
+  return true;
+}
+
+void Backend::DestroyFsrImages() {
+  for (FsrImage& image : fsr_images_) {
+    if (image.view) vkDestroyImageView(device_, image.view, nullptr);
+    if (image.image) vkDestroyImage(device_, image.image, nullptr);
+    if (image.memory) vkFreeMemory(device_, image.memory, nullptr);
+    image = {};
+  }
+  fsr_extent_ = {};
+  fsr_descriptors_dirty_ = true;
+}
+
+void Backend::DestroyFsr() {
+  if (fsr_pool_) vkDestroyDescriptorPool(device_, fsr_pool_, nullptr);
+  DestroyFsrImages();
+  for (VkPipeline& pipeline : fsr_pipelines_) {
+    if (pipeline) vkDestroyPipeline(device_, pipeline, nullptr);
+    pipeline = VK_NULL_HANDLE;
+  }
+  if (fsr_layout_) vkDestroyPipelineLayout(device_, fsr_layout_, nullptr);
+  if (fsr_dsl_) vkDestroyDescriptorSetLayout(device_, fsr_dsl_, nullptr);
+  fsr_layout_ = VK_NULL_HANDLE;
+  fsr_dsl_ = VK_NULL_HANDLE;
+  fsr_pool_ = VK_NULL_HANDLE;
+}
+
 bool Backend::EnsurePresentResources() {
   if (present_src_ == VK_NULL_HANDLE) {
     if (!AllocImage(device_, phys_, SW(kWidth), SH(kHeight), VK_FORMAT_R8G8B8A8_UNORM,
@@ -6251,6 +6505,9 @@ void Renderer::SetCamera(float fov_y, float near_z, float far_z) {
 }
 void Renderer::SetLowEnd(bool crowd, bool half_textures) {
   AsBackend(backend_)->SetLowEnd(crowd, half_textures);
+}
+void Renderer::SetFsr(float scale, float sharpness) {
+  AsBackend(backend_)->SetFsr(scale, sharpness);
 }
 void Renderer::SetQuality(bool msaa, uint32_t anisotropy, float sharpen) {
   AsBackend(backend_)->SetQuality(msaa, anisotropy, sharpen);
