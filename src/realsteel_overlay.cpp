@@ -1,4 +1,5 @@
 #include <ctime>
+#include <thread>
 #include "realsteel_overlay.h"
 #include "realsteel_framerate.h"
 
@@ -177,8 +178,6 @@ const std::vector<Setting>& Settings() {
        {{"30", "30"}, {"60", "60"}, {"90", "90"}, {"120", "120"}}},
       {"Display", "Gamma", "realsteel_native_gamma", Kind::kSlider, "1.28",
        "Lower is brighter. 1.28 is the original look.", {}, 0.80f, 1.80f},
-      {"Graphics", "Zandatsu optimizations", "realsteel_zandatsu_optimizations", Kind::kToggle,
-       "false", "Fold full-pass clears into Vulkan load operations and skip redundant render state work."},
       {"Graphics", "Frame generation", "realsteel_framegen", Kind::kToggle, "false",
        "Interpolate an extra frame between consecutive rendered frames. Adds display latency."},
       {"Graphics", "FSR 1.0", "realsteel_fsr_mode", Kind::kChoice, "off",
@@ -214,7 +213,7 @@ const std::vector<Setting>& Settings() {
       {"Display", "Show GPU frame time", "realsteel_show_gpu", Kind::kToggle, "false",
        "Vulkan GPU time per frame. Requires timestamp support."},
       {"Display", "Show CPU usage", "realsteel_show_cpu", Kind::kToggle, "false",
-       "Game process CPU usage. 100% is one fully occupied core."},
+       "Game process CPU usage as a share of total CPU capacity."},
       {"Display", "Show memory use", "realsteel_show_memory", Kind::kToggle, "false",
        "Memory the game uses, memory still free on the device, and graphics "
        "memory where the driver reports it. Shown with the frame rate counter."},
@@ -1070,14 +1069,16 @@ class FpsCounter : public rex::ui::ImGuiDialog {
  protected:
   void OnDraw(ImGuiIO& io) override {
     const float ui = UiScale(io);
-    ImGui::PushFont(g_font, 17.0f * ui);
+    ImGui::PushFont(g_font, 22.0f * ui);
     const std::string corner = REXCVAR_GET(realsteel_fps_position);
     const bool right = corner == "top_right" || corner == "bottom_right";
     const bool bottom = corner == "bottom_left" || corner == "bottom_right";
     ImGui::SetNextWindowPos(ImVec2(right ? io.DisplaySize.x - 10.0f * ui : 10.0f * ui,
                                    bottom ? io.DisplaySize.y - 8.0f * ui : 8.0f * ui),
                             ImGuiCond_Always, ImVec2(right ? 1.0f : 0.0f, bottom ? 1.0f : 0.0f));
-    ImGui::SetNextWindowBgAlpha(0.45f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 9.0f * ui);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * ui, 9.0f * ui));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.04f, 0.08f, 0.11f, 0.90f));
     if (ImGui::Begin("##realsteel_fps", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
                          ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove |
@@ -1085,9 +1086,17 @@ class FpsCounter : public rex::ui::ImGuiDialog {
                          ImGuiWindowFlags_NoFocusOnAppearing |
                          ImGuiWindowFlags_NoBringToFrontOnFocus |
                          ImGuiWindowFlags_AlwaysAutoResize)) {
-      if (REXCVAR_GET(realsteel_show_fps)) ImGui::Text("FPS original  %.0f", double(g_fps.load()));
+      if (REXCVAR_GET(realsteel_show_fps)) {
+        ImGui::PushFont(g_font, 29.0f * ui);
+        ImGui::TextColored(ImVec4(0.42f, 0.93f, 0.84f, 1.0f),
+                           "%.0f FPS original", double(g_fps.load()));
+        ImGui::PopFont();
+      }
       if (REXCVAR_GET(realsteel_show_presented_fps)) {
-        ImGui::Text("FPS presented  %.0f", double(g_presented_fps.load()));
+        ImGui::PushFont(g_font, 29.0f * ui);
+        ImGui::TextColored(ImVec4(0.42f, 0.93f, 0.84f, 1.0f),
+                           "%.0f FPS presented", double(g_presented_fps.load()));
+        ImGui::PopFont();
       }
       if (REXCVAR_GET(realsteel_show_frametime)) {
         const float fps = g_fps.load();
@@ -1106,7 +1115,9 @@ class FpsCounter : public rex::ui::ImGuiDialog {
           const std::clock_t ticks = std::clock();
           if (ticks != std::clock_t(-1)) {
             if (cpu_sampled_ != std::chrono::steady_clock::time_point{} && ticks >= cpu_ticks_) {
-              cpu_percent_ = 100.0 * double(ticks - cpu_ticks_) / CLOCKS_PER_SEC / elapsed;
+              const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+              cpu_percent_ = std::clamp(
+                  100.0 * double(ticks - cpu_ticks_) / CLOCKS_PER_SEC / elapsed / cores, 0.0, 100.0);
             }
             cpu_ticks_ = ticks;
             cpu_sampled_ = now;
@@ -1134,6 +1145,8 @@ class FpsCounter : public rex::ui::ImGuiDialog {
       }
     }
     ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
     ImGui::PopFont();
   }
 };

@@ -75,8 +75,6 @@ REXCVAR_DEFINE_DOUBLE(realsteel_native_gamma, 1.28, "Real Steel",
 REXCVAR_DEFINE_INT32(realsteel_native_scale, 1, "Real Steel",
                      "Internal resolution multiplier of the native renderer "
                      "(1 = 1280x720, 2 = 2560x1440, 3 = 3840x2160)");
-REXCVAR_DEFINE_BOOL(realsteel_zandatsu_optimizations, false, "Real Steel",
-                    "Zandatsu-inspired attachment clears and render-state optimizations");
 REXCVAR_DEFINE_BOOL(realsteel_framegen, false, "Real Steel", "Interpolate a frame between real frames");
 REXCVAR_DEFINE_STRING(realsteel_fsr_mode, "off", "Real Steel", "AMD FidelityFX Super Resolution 1.0 mode");
 REXCVAR_DEFINE_DOUBLE(realsteel_fsr_sharpness, 0.0, "Real Steel", "FSR 1.0 RCAS strength (0-1)");
@@ -666,7 +664,7 @@ void WorkerMain() {
     if (fsr == "quality") fsr_scale = 1.5f;
     else if (fsr == "balanced") fsr_scale = 1.7f;
     else if (fsr == "performance") fsr_scale = 2.0f;
-    renderer->SetZandatsuOptimizations(REXCVAR_GET(realsteel_zandatsu_optimizations));
+    renderer->SetZandatsuOptimizations(true);
     renderer->SetFramegen(REXCVAR_GET(realsteel_framegen),
                           uint32_t(std::max(0, framerate::DisplayRefreshHz())));
     renderer->SetFsr(fsr_scale, static_cast<float>(REXCVAR_GET(realsteel_fsr_sharpness)));
