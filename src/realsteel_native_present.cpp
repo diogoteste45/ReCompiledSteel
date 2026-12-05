@@ -666,9 +666,9 @@ void WorkerMain() {
     if (fsr == "quality") fsr_scale = 1.5f;
     else if (fsr == "balanced") fsr_scale = 1.7f;
     else if (fsr == "performance") fsr_scale = 2.0f;
-    renderer->SetZandatsuOptimizations(true);
     else if (fsr == "custom")
       fsr_scale = float(std::clamp(REXCVAR_GET(realsteel_fsr_custom_scale), 1.25, 2.5));
+    renderer->SetZandatsuOptimizations(true);
     renderer->SetFramegen(REXCVAR_GET(realsteel_framegen),
                           uint32_t(std::clamp(REXCVAR_GET(realsteel_framegen_scale), 50, 100)),
                           uint32_t(std::max(0, framerate::DisplayRefreshHz())));
