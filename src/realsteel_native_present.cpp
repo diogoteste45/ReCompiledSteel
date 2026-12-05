@@ -74,6 +74,7 @@ REXCVAR_DEFINE_DOUBLE(realsteel_native_gamma, 1.28, "Real Steel",
 REXCVAR_DEFINE_INT32(realsteel_native_scale, 1, "Real Steel",
                      "Internal resolution multiplier of the native renderer "
                      "(1 = 1280x720, 2 = 2560x1440, 3 = 3840x2160)");
+REXCVAR_DEFINE_STRING(realsteel_spatial_scale, "off", "Real Steel", "Spatial upscaling preset");
 REXCVAR_DEFINE_STRING(realsteel_native_resolution, "1280x720", "Real Steel",
                       "Internal resolution of the native renderer as WxH. Need "
                       "not be 16:9 (1280x800 = Steam Deck panel, 1280x960 = "
@@ -282,6 +283,17 @@ void InternalResolution(uint32_t& w, uint32_t& h) {
       !(pw == 1280 && ph == 720)) {
     w = pw;
     h = ph;
+  }
+  const std::string preset = REXCVAR_GET(realsteel_spatial_scale);
+  if (preset == "quality") {
+    w = 960;
+    h = 540;
+  } else if (preset == "balanced") {
+    w = 854;
+    h = 480;
+  } else if (preset == "performance") {
+    w = 640;
+    h = 360;
   }
 }
 

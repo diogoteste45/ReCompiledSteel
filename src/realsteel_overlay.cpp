@@ -176,6 +176,10 @@ const std::vector<Setting>& Settings() {
        {{"30", "30"}, {"60", "60"}, {"90", "90"}, {"120", "120"}}},
       {"Display", "Gamma", "realsteel_native_gamma", Kind::kSlider, "1.28",
        "Lower is brighter. 1.28 is the original look.", {}, 0.80f, 1.80f},
+      {"Upscaling", "Spatial upscaling", "realsteel_spatial_scale", Kind::kChoice, "off",
+       "Selects the internal resolution for the Vulkan display scaler.",
+       {{"Off", "off"}, {"Quality (540p)", "quality"},
+        {"Balanced (480p)", "balanced"}, {"Performance (360p)", "performance"}}},
       {"Upscaling", "Sharpening", "realsteel_native_sharpen", Kind::kSlider, "0",
        "Sharpens the final picture. 0 is off; useful when the internal "
        "resolution is below the screen's.", {}, 0.0f, 1.0f},

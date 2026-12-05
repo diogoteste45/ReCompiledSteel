@@ -3090,7 +3090,7 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
     rendering.colorAttachmentCount = 1;
     rendering.pColorAttachments = &color_att;
     rendering.pDepthAttachment = &depth_att;
-    if (gpu_used_[slot_] != 0) GpuStamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    if (gpu_profiling_ && gpu_used_[slot_] != 0) GpuStamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
     vkCmdBeginRendering(cmd_, &rendering);
     rendering_active = true;
     cur_rt->cleared_once = true;
@@ -3116,7 +3116,7 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
     if (!rendering_active) return;
     vkCmdEndRendering(cmd_);
     rendering_active = false;
-    if (gpu_used_[slot_] != 0) {
+    if (gpu_profiling_ && gpu_used_[slot_] != 0) {
       GpuStamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
       if (cur_rt != nullptr) {
         gpu_info_[slot_].push_back({SW(cur_rt->width), SH(cur_rt->height), draws_in_pass, 0});
