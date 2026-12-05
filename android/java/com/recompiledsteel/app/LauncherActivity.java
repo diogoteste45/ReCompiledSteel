@@ -465,23 +465,48 @@ public class LauncherActivity extends Activity {
     private void graphicsMenu() {
         String[] labels = {"Graphics driver", "Internal resolution", "Anti-aliasing",
                 "Texture filtering", "V-sync", "Show FPS"};
-        new AlertDialog.Builder(this).setTitle("Graphics settings")
-                .setItems(labels, (dialog, index) -> {
-                    switch (index) {
-                        case 0: driverMenu(); break;
-                        case 1: graphicsChoice(labels[index], "realsteel_native_resolution",
-                                new String[]{"640x360", "854x480", "960x540", "1280x720",
-                                        "1600x900", "1920x1080", "2560x1440", "3840x2160", "5120x2880"}); break;
-                        case 2: graphicsChoice(labels[index], "realsteel_native_aa",
-                                new String[]{"msaa", "msaa_fxaa", "fxaa", "off"}); break;
-                        case 3: graphicsChoice(labels[index], "realsteel_native_anisotropy",
-                                new String[]{"1", "2", "4", "8", "16"}); break;
-                        case 4: graphicsChoice(labels[index], "realsteel_native_vsync",
-                                new String[]{"auto", "on", "off"}); break;
-                        case 5: graphicsChoice(labels[index], "realsteel_show_fps",
-                                new String[]{"false", "true"}); break;
-                    }
-                }).setNegativeButton("Close", null).show();
+        android.app.Dialog dialog = new android.app.Dialog(this);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(18), dp(14), dp(18), dp(8));
+        panel.setBackground(rounded(CARD, CARD_EDGE, 18));
+        TextView title = new TextView(this);
+        title.setText("Graphics settings");
+        title.setTextSize(22);
+        title.setTextColor(TEXT);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setPadding(0, 0, 0, dp(14));
+        panel.addView(title);
+        for (int i = 0; i < labels.length; i++) {
+            final int index = i;
+            addButton(panel, labels[index], false, v -> {
+                dialog.dismiss();
+                switch (index) {
+                    case 0: driverMenu(); break;
+                    case 1: graphicsChoice(labels[index], "realsteel_native_resolution",
+                            new String[]{"640x360", "854x480", "960x540", "1280x720",
+                                    "1600x900", "1920x1080", "2560x1440", "3840x2160", "5120x2880"}); break;
+                    case 2: graphicsChoice(labels[index], "realsteel_native_aa",
+                            new String[]{"msaa", "msaa_fxaa", "fxaa", "off"}); break;
+                    case 3: graphicsChoice(labels[index], "realsteel_native_anisotropy",
+                            new String[]{"1", "2", "4", "8", "16"}); break;
+                    case 4: graphicsChoice(labels[index], "realsteel_native_vsync",
+                            new String[]{"auto", "on", "off"}); break;
+                    case 5: graphicsChoice(labels[index], "realsteel_show_fps",
+                            new String[]{"false", "true"}); break;
+                }
+            });
+        }
+        addButton(panel, "Close", false, v -> dialog.dismiss());
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(panel);
+        dialog.setContentView(scroll);
+        dialog.show();
+        WindowManager.LayoutParams params = dialog.getWindow().getAttributes();
+        params.width = Math.min(getResources().getDisplayMetrics().widthPixels - dp(32), dp(440));
+        params.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+        dialog.getWindow().setAttributes(params);
+        dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
     }
 
     private void graphicsChoice(String title, String key, String[] values) {
@@ -498,14 +523,14 @@ public class LauncherActivity extends Activity {
         String prefix = key + "=";
         int selected = -1;
         StringBuilder preserved = new StringBuilder();
-        for (String line : content.split("\r?\n")) {
+        for (String line : content.split("\\r?\\n")) {
             if (line.startsWith(prefix)) {
                 selected = java.util.Arrays.asList(values).indexOf(line.substring(prefix.length()));
             } else if (!line.isEmpty()) {
                 preserved.append(line).append('\n');
             }
         }
-        new AlertDialog.Builder(this).setTitle(title)
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(title)
                 .setSingleChoiceItems(values, selected, (dialog, index) -> {
                     java.io.FileOutputStream output = null;
                     try {
@@ -616,11 +641,91 @@ public class LauncherActivity extends Activity {
                             + "storage or its SD card (not a cloud or Downloads shortcut).");
             return;
         }
+        if (!RunState.hasFileAccess()) {
+            askFileAccess();
+            return;
+        }
+        File selected = new File(folder);
+        File extracted = new File(selected, "game/default.xex").isFile() ? selected
+                : new File(selected, "work/game/default.xex").isFile() ? new File(selected, "work")
+                : new File(selected, "default.xex").isFile() ? selected.getParentFile() : null;
+        if (extracted != null) {
+            confirmExtractedInstall(extracted, new File(selected, "default.xex").isFile()
+                    ? selected : new File(extracted, "game"));
+            return;
+        }
         message.setText("Looking through " + folder + " ...");
         new Thread(() -> {
             Map<String, String> found = Installer.find(folder);
             runOnUiThread(() -> confirmInstall(folder, found));
         }, "RS scan").start();
+    }
+
+    private void confirmExtractedInstall(File source, File game) {
+        File update = new File(source, "tu");
+        File patch = new File(game, "default.xexp");
+        if (!patch.isFile()) patch = new File(update, "default.xexp");
+        if (!patch.isFile() || !new File(game, "pac/_startup.pac").isFile()
+                || !new File(update, "pac").isDirectory()) {
+            message.setText("Select the full extracted game and update. Required: game/default.xex, "
+                    + "game/pac/_startup.pac, default.xexp and tu/pac.");
+            return;
+        }
+        File titlePatch = patch;
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Install extracted game")
+                .setMessage(source.getAbsolutePath())
+                .setPositiveButton("Install", (d, w) -> installExtracted(game, update, titlePatch))
+                .setNegativeButton("Cancel", null).show();
+    }
+
+    private static void copyExtractedTree(File source, File target) throws java.io.IOException {
+        if (Files.isSymbolicLink(source.toPath())) return;
+        if (!source.isDirectory()) {
+            Files.copy(source.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            return;
+        }
+        Files.createDirectories(target.toPath());
+        File[] children = source.listFiles();
+        if (children == null) throw new java.io.IOException("Cannot read " + source);
+        for (File child : children) copyExtractedTree(child, new File(target, child.getName()));
+    }
+
+    private void installExtracted(File game, File update, File patch) {
+        installing = true;
+        refresh();
+        message.setText("Copying game files...");
+        new Thread(() -> {
+            String result;
+            try {
+                File root = RunState.dataRoot();
+                File gameDest = new File(root, "game");
+                File updateDest = new File(root, "tu");
+                if (gameDest.getCanonicalFile().toPath().startsWith(game.getCanonicalFile().toPath())
+                        && !game.getCanonicalFile().equals(gameDest.getCanonicalFile())) {
+                    throw new java.io.IOException("Select the game folder, outside the installation directory.");
+                }
+                if (!game.getCanonicalFile().equals(gameDest.getCanonicalFile())) {
+                    copyExtractedTree(game, gameDest);
+                }
+                if (!update.getCanonicalFile().equals(updateDest.getCanonicalFile())) {
+                    copyExtractedTree(update, updateDest);
+                }
+                File patchDest = new File(gameDest, "default.xexp");
+                if (!patch.getCanonicalFile().equals(patchDest.getCanonicalFile())) {
+                    copyExtractedTree(patch, patchDest);
+                }
+                result = "Installed. Press Start to play.";
+            } catch (java.io.IOException | SecurityException error) {
+                result = "Could not install game files. " + error.getMessage();
+            }
+            String status = result;
+            runOnUiThread(() -> {
+                installing = false;
+                crashNote = status;
+                refresh();
+            });
+        }, "RS extracted install").start();
     }
 
     private void confirmInstall(String folder, Map<String, String> found) {
