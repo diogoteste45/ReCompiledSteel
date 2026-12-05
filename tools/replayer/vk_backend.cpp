@@ -369,6 +369,8 @@ class Backend {
   bool framegen_failed_ = false;
   bool framegen_history_valid_ = false;
   VkExtent2D framegen_extent_{};
+  VkExtent2D framegen_output_extent_{};
+  uint32_t framegen_scale_percent_ = 75;
   FsrImage framegen_history_{};
   FsrImage framegen_output_{};
   VkDescriptorSetLayout framegen_dsl_{};
@@ -656,8 +658,9 @@ class Backend {
     }
   }
   void SetZandatsuOptimizations(bool enabled) { zandatsu_optimizations_ = enabled; }
-  void SetFramegen(bool enabled, uint32_t refresh_hz) {
+  void SetFramegen(bool enabled, uint32_t scale_percent, uint32_t refresh_hz) {
     framegen_refresh_hz_ = refresh_hz;
+    framegen_scale_percent_ = std::clamp(scale_percent, 50u, 100u);
     if (framegen_enabled_ == enabled) return;
     framegen_enabled_ = enabled;
     framegen_history_valid_ = false;
@@ -4805,7 +4808,7 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
     }
     if (interpolated) first_present_ready = framegen_mid_semaphores_[present_index];
     DrawPresentPicture(present_index, interpolated ? framegen_picture_ : real_picture,
-                       real_source, real_upscaled, px, py, pw, ph);
+                       interpolated ? framegen_output_extent_ : real_source, real_upscaled, px, py, pw, ph);
 
     VkImageMemoryBarrier2 to_present{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     to_present.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -5894,14 +5897,19 @@ bool Backend::EnsureFramegen(VkExtent2D extent, VkImageView source) {
     }
   }
 
-  if (extent.width == framegen_extent_.width && extent.height == framegen_extent_.height &&
-      source == framegen_source_view_) return true;
+  const VkExtent2D generated{
+      std::max(1u, extent.width * framegen_scale_percent_ / 100),
+      std::max(1u, extent.height * framegen_scale_percent_ / 100)};
+  const bool size_changed = extent.width != framegen_extent_.width ||
+      extent.height != framegen_extent_.height || generated.width != framegen_output_extent_.width ||
+      generated.height != framegen_output_extent_.height;
+  if (!size_changed && source == framegen_source_view_) return true;
   WaitFlight();
   framegen_history_valid_ = false;
-  if (extent.width != framegen_extent_.width || extent.height != framegen_extent_.height) {
+  if (size_changed) {
     DestroyFramegenImages();
-    const auto create_image = [&](FsrImage& image, VkImageUsageFlags usage) {
-      if (!AllocImage(device_, phys_, extent.width, extent.height, VK_FORMAT_R8G8B8A8_UNORM,
+    const auto create_image = [&](FsrImage& image, VkExtent2D size, VkImageUsageFlags usage) {
+      if (!AllocImage(device_, phys_, size.width, size.height, VK_FORMAT_R8G8B8A8_UNORM,
                       VK_IMAGE_USAGE_SAMPLED_BIT | usage, &image.image, &image.memory)) {
         return false;
       }
@@ -5913,9 +5921,10 @@ bool Backend::EnsureFramegen(VkExtent2D extent, VkImageView source) {
       VK_CHECK(vkCreateImageView(device_, &view, nullptr, &image.view));
       return true;
     };
-    if (!create_image(framegen_history_, VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
-        !create_image(framegen_output_, VK_IMAGE_USAGE_STORAGE_BIT)) return false;
+    if (!create_image(framegen_history_, extent, VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+        !create_image(framegen_output_, generated, VK_IMAGE_USAGE_STORAGE_BIT)) return false;
     framegen_extent_ = extent;
+    framegen_output_extent_ = generated;
   }
 
   const VkDescriptorImageInfo images[] = {
@@ -5988,7 +5997,8 @@ bool Backend::RecordFramegen(VkImage current, VkImageView view, VkExtent2D exten
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, framegen_pipeline_);
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, framegen_layout_,
                             0, 1, &framegen_compute_, 0, nullptr);
-    vkCmdDispatch(cmd_, (extent.width + 7) / 8, (extent.height + 7) / 8, 1);
+    vkCmdDispatch(cmd_, (framegen_output_extent_.width + 7) / 8,
+                  (framegen_output_extent_.height + 7) / 8, 1);
     PictureBarrier(framegen_output_.image, VK_IMAGE_LAYOUT_GENERAL, sampled,
                    compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, fragment, sample_read);
   }
@@ -6082,6 +6092,7 @@ void Backend::DestroyFramegenImages() {
   }
   framegen_history_valid_ = false;
   framegen_extent_ = {};
+  framegen_output_extent_ = {};
   framegen_source_view_ = VK_NULL_HANDLE;
 }
 
@@ -6908,8 +6919,8 @@ void Renderer::SetLowEnd(bool crowd, bool half_textures) {
 void Renderer::SetZandatsuOptimizations(bool enabled) {
   AsBackend(backend_)->SetZandatsuOptimizations(enabled);
 }
-void Renderer::SetFramegen(bool enabled, uint32_t refresh_hz) {
-  AsBackend(backend_)->SetFramegen(enabled, refresh_hz);
+void Renderer::SetFramegen(bool enabled, uint32_t scale_percent, uint32_t refresh_hz) {
+  AsBackend(backend_)->SetFramegen(enabled, scale_percent, refresh_hz);
 }
 void Renderer::SetFsr(float scale, float sharpness) {
   AsBackend(backend_)->SetFsr(scale, sharpness);
