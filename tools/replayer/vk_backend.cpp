@@ -1,6 +1,7 @@
 #include "vk_backend.h"
 #include "present_spv.h"
 #include "fsr1_spv.h"
+#include "framegen_spv.h"
 
 #include "shader_library.h"
 #include "texture_decode.h"
@@ -336,6 +337,8 @@ class Backend {
   VkFormat present_pipeline_format_ = VK_FORMAT_UNDEFINED;
   bool present_src_written_ = false;  // present_set_ points at present_src_
   bool EnsurePresentResources();
+  void DrawPresentPicture(uint32_t present_index, VkDescriptorSet picture, VkExtent2D source,
+                          bool upscaled, float px, float py, float pw, float ph);
   struct FsrImage {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -360,6 +363,35 @@ class Backend {
   bool RunFsr(VkExtent2D extent);
   void DestroyFsrImages();
   void DestroyFsr();
+  bool framegen_enabled_ = false;
+  bool framegen_failed_ = false;
+  bool framegen_history_valid_ = false;
+  VkExtent2D framegen_extent_{};
+  FsrImage framegen_history_{};
+  FsrImage framegen_output_{};
+  VkDescriptorSetLayout framegen_dsl_{};
+  VkDescriptorPool framegen_pool_{};
+  VkDescriptorSet framegen_compute_{};
+  VkDescriptorSet framegen_picture_{};
+  VkPipelineLayout framegen_layout_{};
+  VkPipeline framegen_pipeline_{};
+  VkImageView framegen_source_view_{};
+  std::vector<VkSemaphore> framegen_real_semaphores_;
+  std::vector<VkSemaphore> framegen_mid_semaphores_;
+  std::chrono::steady_clock::time_point framegen_previous_time_{};
+  uint64_t framegen_previous_index_ = 0;
+  uint32_t framegen_refresh_hz_ = 0;
+  bool EnsureFramegen(VkExtent2D extent, VkImageView source);
+  bool RecordFramegen(VkImage current, VkImageView view, VkExtent2D extent, bool interpolate);
+  void DestroyFramegen();
+  void DestroyFramegenImages();
+  void DestroyFramegenSemaphores();
+  bool PresentRealFrame(VkDescriptorSet picture, VkExtent2D source, bool upscaled,
+                        float px, float py, float pw, float ph);
+  bool QueuePresent(uint32_t index, VkSemaphore ready);
+  void PictureBarrier(VkImage image, VkImageLayout from, VkImageLayout to,
+                      VkPipelineStageFlags2 source_stage, VkAccessFlags2 source_access,
+                      VkPipelineStageFlags2 dest_stage, VkAccessFlags2 dest_access);
   // UI overlay (see OverlayFrame in the header).
   struct OverlayTexture {
     VkImage image = VK_NULL_HANDLE;
@@ -619,6 +651,13 @@ class Backend {
       options_.half_textures = half_textures;
       texture_reload_ = true;  // the heap is rebuilt at the next frame
     }
+  }
+  void SetFramegen(bool enabled, uint32_t refresh_hz) {
+    framegen_refresh_hz_ = refresh_hz;
+    if (framegen_enabled_ == enabled) return;
+    framegen_enabled_ = enabled;
+    framegen_history_valid_ = false;
+    framegen_previous_time_ = {};
   }
   void SetFsr(float scale, float sharpness) {
     fsr_scale_ = scale;
@@ -2752,6 +2791,18 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
   PresentRect(px, py, pw, ph);
   const VkExtent2D output{uint32_t(pw), uint32_t(ph)};
   uint32_t render_w = pending_w_, render_h = pending_h_;
+  if (!framegen_enabled_ && framegen_pool_) {
+    WaitFlight();
+    DestroyFramegen();
+  }
+  const auto framegen_interval = t_frame0 - framegen_previous_time_;
+  const bool stable_framegen_interval =
+      framegen_previous_time_ != std::chrono::steady_clock::time_point{} &&
+      (frame.index == 0 || framegen_previous_index_ == 0 ||
+       frame.index - framegen_previous_index_ == 1) &&
+      framegen_interval >= std::chrono::milliseconds(
+          framegen_refresh_hz_ ? std::max(8u, 1800u / framegen_refresh_hz_) : 8u) &&
+      framegen_interval <= std::chrono::milliseconds(70);
   const bool fsr_requested = fsr_scale_ > 1.0f && !fsr_unavailable_ && swapchain_ &&
                              output.width >= 640 && output.height >= 360;
   if (fsr_requested) {
@@ -2779,6 +2830,8 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
     out_w_ = render_w;
     out_h_ = render_h;
     fsr_descriptors_dirty_ = true;
+    framegen_source_view_ = VK_NULL_HANDLE;
+    framegen_history_valid_ = false;
   }
   const bool heap_reset = rescale || texture_reload_ || texture_count_ + 320 > kMaxTextures ||
                           cube_count_ + 16 > kMaxCubeTextures;
@@ -4635,6 +4688,11 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
   // Window presentation: blit the presented surface (already in
   // TRANSFER_SRC after the readback copy) into the acquired swapchain image.
   uint32_t present_index = UINT32_MAX;
+  VkSemaphore first_present_ready = render_sem_;
+  VkDescriptorSet real_picture = VK_NULL_HANDLE;
+  VkExtent2D real_source{};
+  bool real_upscaled = false;
+  bool interpolated = false;
   if (options_.window && swapchain_ != VK_NULL_HANDLE) {
     const VkResult acq = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX,
                                                acquire_sem_, VK_NULL_HANDLE,
@@ -4675,7 +4733,9 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
     b1[0].srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
     b1[0].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     b1[0].dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-    if (fsr_requested) b1[0].dstStageMask |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    if (fsr_requested || (framegen_enabled_ && fsr_compute_supported_)) {
+      b1[0].dstStageMask |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    }
     b1[0].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
     b1[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     b1[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -4695,55 +4755,19 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
     const bool fsr_active = fsr_requested && SW(kWidth) <= output.width &&
                             SH(kHeight) <= output.height && RunFsr(output);
 
-    VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    att.imageView = sc_views_[present_index];
-    att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;  // black bars
-    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    ri.renderArea = {{0, 0}, sc_image_extent_};
-    ri.layerCount = 1;
-    ri.colorAttachmentCount = 1;
-    ri.pColorAttachments = &att;
-    vkCmdBeginRendering(cmd_, &ri);
-    const VkViewport pvp = MapViewport(px, py, pw, ph);
-    VkRect2D psc = MapRect(0.0f, 0.0f, float(sc_extent_.width), float(sc_extent_.height));
-    if (!options_.present_stretch && options_.picture_aspect > 0.0f &&
-        options_.aspect_mask_2d && !frame_is_scene_) {
-      // 16:9 band of the picture rectangle; the rest stays black.
-      const float rel = options_.picture_aspect / (16.0f / 9.0f);
-      const float bw = rel > 1.0f ? pw / rel : pw;
-      const float bh = rel < 1.0f ? ph * rel : ph;
-      psc = MapRect(px + (pw - bw) * 0.5f, py + (ph - bh) * 0.5f, bw, bh);
+    real_picture = fsr_active ? fsr_present_set_ : present_set_;
+    real_source = fsr_active ? output : VkExtent2D{SW(kWidth), SH(kHeight)};
+    real_upscaled = fsr_active;
+    if (framegen_enabled_ && !framegen_failed_ && fsr_compute_supported_) {
+      const VkImage image = fsr_active ? fsr_images_[1].image : present_src_;
+      const VkImageView view = fsr_active ? fsr_images_[1].view : present_src_view_;
+      interpolated = RecordFramegen(image, view, real_source, stable_framegen_interval);
+      framegen_previous_time_ = t_frame0;
+      framegen_previous_index_ = frame.index;
     }
-    vkCmdSetViewport(cmd_, 0, 1, &pvp);
-    vkCmdSetScissor(cmd_, 0, 1, &psc);
-    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, present_pipeline_);
-    const VkDescriptorSet picture = fsr_active ? fsr_present_set_ : present_set_;
-    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                            present_layout_, 0, 1, &picture, 0, nullptr);
-    const float gamma = options_.output_gamma > 0.0f ? options_.output_gamma : 1.0f;
-    struct {
-      float gamma, sharpen, texel_x, texel_y;
-      uint32_t mode;
-      float paper, peak;
-      uint32_t fxaa;
-    } present_pc{gamma,
-                 fsr_active ? 0.0f : std::clamp(options_.sharpen, 0.0f, 1.0f),
-                 1.0f / float(fsr_active ? output.width : SW(kWidth)),
-                 1.0f / float(fsr_active ? output.height : SH(kHeight)),
-                 hdr_mode_,
-                 options_.hdr_paper_nits,
-                 options_.hdr_peak_nits,
-                 options_.fxaa ? 1u : 0u};
-    vkCmdPushConstants(cmd_, present_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32,
-                       &present_pc);
-    float present_rot[2];
-    QuarterTurn(present_rot);
-    vkCmdPushConstants(cmd_, present_layout_, VK_SHADER_STAGE_VERTEX_BIT, 32, 8, present_rot);
-    vkCmdDraw(cmd_, 3, 1, 0, 0);
-    DrawOverlay();
-    vkCmdEndRendering(cmd_);
+    if (interpolated) first_present_ready = framegen_mid_semaphores_[present_index];
+    DrawPresentPicture(present_index, interpolated ? framegen_picture_ : real_picture,
+                       real_source, real_upscaled, px, py, pw, ph);
 
     VkImageMemoryBarrier2 to_present{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     to_present.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -4769,7 +4793,7 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
     submit.pWaitSemaphores = &acquire_sem_;
     submit.pWaitDstStageMask = &wait_stage;
     submit.signalSemaphoreCount = 1;
-    submit.pSignalSemaphores = &render_sem_;
+    submit.pSignalSemaphores = &first_present_ready;
   }
   // Record is done; now the previous frame must be (one frame in flight at a
   // time: frames share render targets and persistent images, and the GPU
@@ -4782,17 +4806,17 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
   VK_CHECK(vkQueueSubmit(queue_, 1, &submit, slots_[slot_].fence));
   slots_[slot_].in_flight = true;
   if (present_index != UINT32_MAX) {
-    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-    pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &render_sem_;
-    pi.swapchainCount = 1;
-    pi.pSwapchains = &swapchain_;
-    pi.pImageIndices = &present_index;
-    const VkResult pr = vkQueuePresentKHR(queue_, &pi);
-    if (pr == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
-    if (pr == VK_ERROR_OUT_OF_DATE_KHR || (pr == VK_SUBOPTIMAL_KHR && kRebuildOnSuboptimal)) {
-      swapchain_dirty_ = true;
+    if (!QueuePresent(present_index, first_present_ready)) {
+      framegen_history_valid_ = false;
+    } else if (interpolated) {
+      const auto midpoint_sent = std::chrono::steady_clock::now();
+      std::this_thread::sleep_until(midpoint_sent + framegen_interval / 2);
+      if (!PresentRealFrame(real_picture, real_source, real_upscaled, px, py, pw, ph)) {
+        framegen_history_valid_ = false;
+      }
     }
+  } else {
+    framegen_history_valid_ = false;
   }
   // Readbacks, pass dumps and --vktrace read what this frame wrote.
   if (want_rgba || options_.trace) WaitFlight();
@@ -5080,6 +5104,8 @@ Backend::~Backend() {
     if (overlay_pipeline_) vkDestroyPipeline(device_, overlay_pipeline_, nullptr);
     if (overlay_layout_) vkDestroyPipelineLayout(device_, overlay_layout_, nullptr);
     if (overlay_pool_) vkDestroyDescriptorPool(device_, overlay_pool_, nullptr);
+    DestroyFramegen();
+    DestroyFramegenSemaphores();
     DestroyFsr();
     if (present_pipeline_) vkDestroyPipeline(device_, present_pipeline_, nullptr);
     if (present_layout_) vkDestroyPipelineLayout(device_, present_layout_, nullptr);
@@ -5766,6 +5792,327 @@ void Backend::RunAmbientOcclusion(RtEntry* rt) {
   vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 4, 1, &cset_, 0, nullptr);
 }
 
+bool Backend::EnsureFramegen(VkExtent2D extent, VkImageView source) {
+  if (!framegen_layout_) {
+    VkFormatProperties format{};
+    vkGetPhysicalDeviceFormatProperties(phys_, VK_FORMAT_R8G8B8A8_UNORM, &format);
+    if (!(format.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) return false;
+    const VkDescriptorSetLayoutBinding bindings[] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo descriptor{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    descriptor.bindingCount = 3;
+    descriptor.pBindings = bindings;
+    VK_CHECK(vkCreateDescriptorSetLayout(device_, &descriptor, nullptr, &framegen_dsl_));
+    VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    layout.setLayoutCount = 1;
+    layout.pSetLayouts = &framegen_dsl_;
+    VK_CHECK(vkCreatePipelineLayout(device_, &layout, nullptr, &framegen_layout_));
+    VkShaderModuleCreateInfo shader{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    shader.codeSize = sizeof(kFramegenSpv);
+    shader.pCode = kFramegenSpv;
+    VkShaderModule module{};
+    VK_CHECK(vkCreateShaderModule(device_, &shader, nullptr, &module));
+    VkComputePipelineCreateInfo pipeline{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    pipeline.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    pipeline.stage.module = module;
+    pipeline.stage.pName = "main";
+    pipeline.layout = framegen_layout_;
+    const VkResult result = vkCreateComputePipelines(device_, pipeline_cache_, 1, &pipeline,
+                                                     nullptr, &framegen_pipeline_);
+    vkDestroyShaderModule(device_, module, nullptr);
+    VK_CHECK(result);
+
+    const VkDescriptorPoolSize sizes[] = {
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
+        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1},
+    };
+    VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pool.maxSets = 2;
+    pool.poolSizeCount = 4;
+    pool.pPoolSizes = sizes;
+    VK_CHECK(vkCreateDescriptorPool(device_, &pool, nullptr, &framegen_pool_));
+    const VkDescriptorSetLayout layouts[] = {framegen_dsl_, present_dsl_};
+    VkDescriptorSet sets[2]{};
+    VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    alloc.descriptorPool = framegen_pool_;
+    alloc.descriptorSetCount = 2;
+    alloc.pSetLayouts = layouts;
+    VK_CHECK(vkAllocateDescriptorSets(device_, &alloc, sets));
+    framegen_compute_ = sets[0];
+    framegen_picture_ = sets[1];
+  }
+
+  if (framegen_real_semaphores_.empty()) {
+    framegen_real_semaphores_.resize(sc_images_.size());
+    framegen_mid_semaphores_.resize(sc_images_.size());
+    VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    for (size_t i = 0; i < sc_images_.size(); ++i) {
+      VK_CHECK(vkCreateSemaphore(device_, &semaphore, nullptr, &framegen_real_semaphores_[i]));
+      VK_CHECK(vkCreateSemaphore(device_, &semaphore, nullptr, &framegen_mid_semaphores_[i]));
+    }
+  }
+
+  if (extent.width == framegen_extent_.width && extent.height == framegen_extent_.height &&
+      source == framegen_source_view_) return true;
+  WaitFlight();
+  framegen_history_valid_ = false;
+  if (extent.width != framegen_extent_.width || extent.height != framegen_extent_.height) {
+    DestroyFramegenImages();
+    const auto create_image = [&](FsrImage& image, VkImageUsageFlags usage) {
+      if (!AllocImage(device_, phys_, extent.width, extent.height, VK_FORMAT_R8G8B8A8_UNORM,
+                      VK_IMAGE_USAGE_SAMPLED_BIT | usage, &image.image, &image.memory)) {
+        return false;
+      }
+      VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+      view.image = image.image;
+      view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      view.format = VK_FORMAT_R8G8B8A8_UNORM;
+      view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      VK_CHECK(vkCreateImageView(device_, &view, nullptr, &image.view));
+      return true;
+    };
+    if (!create_image(framegen_history_, VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+        !create_image(framegen_output_, VK_IMAGE_USAGE_STORAGE_BIT)) return false;
+    framegen_extent_ = extent;
+  }
+
+  const VkDescriptorImageInfo images[] = {
+      {present_sampler_, framegen_history_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+      {present_sampler_, source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+      {VK_NULL_HANDLE, framegen_output_.view, VK_IMAGE_LAYOUT_GENERAL},
+      {VK_NULL_HANDLE, framegen_output_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+      {present_sampler_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
+  };
+  const VkDescriptorType types[] = {
+      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER,
+  };
+  VkWriteDescriptorSet writes[5]{};
+  for (uint32_t i = 0; i < 5; ++i) {
+    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[i].dstSet = i < 3 ? framegen_compute_ : framegen_picture_;
+    writes[i].dstBinding = i < 3 ? i : i - 3;
+    writes[i].descriptorCount = 1;
+    writes[i].descriptorType = types[i];
+    writes[i].pImageInfo = &images[i];
+  }
+  vkUpdateDescriptorSets(device_, 5, writes, 0, nullptr);
+  framegen_source_view_ = source;
+  return true;
+}
+
+void Backend::PictureBarrier(VkImage image, VkImageLayout from, VkImageLayout to,
+                             VkPipelineStageFlags2 source_stage, VkAccessFlags2 source_access,
+                             VkPipelineStageFlags2 dest_stage, VkAccessFlags2 dest_access) {
+  VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+  barrier.srcStageMask = source_stage;
+  barrier.srcAccessMask = source_access;
+  barrier.dstStageMask = dest_stage;
+  barrier.dstAccessMask = dest_access;
+  barrier.oldLayout = from;
+  barrier.newLayout = to;
+  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.image = image;
+  barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+  dependency.imageMemoryBarrierCount = 1;
+  dependency.pImageMemoryBarriers = &barrier;
+  vkCmdPipelineBarrier2(cmd_, &dependency);
+}
+
+bool Backend::RecordFramegen(VkImage current, VkImageView view, VkExtent2D extent, bool interpolate) {
+  if (!EnsureFramegen(extent, view)) {
+    WaitFlight();
+    DestroyFramegen();
+    framegen_failed_ = true;
+    std::printf("[vk] frame generation resources unavailable; presenting real frames\n");
+    return false;
+  }
+
+  constexpr auto sampled = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  constexpr auto compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+  constexpr auto fragment = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+  constexpr auto copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+  constexpr auto all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+  constexpr auto write = VK_ACCESS_2_MEMORY_WRITE_BIT;
+  constexpr auto sample_read = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+
+  const bool draw_midpoint = interpolate && framegen_history_valid_;
+  if (draw_midpoint) {
+    PictureBarrier(current, sampled, sampled, all, write, compute, sample_read);
+    PictureBarrier(framegen_output_.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                   all, write, compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, framegen_pipeline_);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, framegen_layout_,
+                            0, 1, &framegen_compute_, 0, nullptr);
+    vkCmdDispatch(cmd_, (extent.width + 7) / 8, (extent.height + 7) / 8, 1);
+    PictureBarrier(framegen_output_.image, VK_IMAGE_LAYOUT_GENERAL, sampled,
+                   compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, fragment, sample_read);
+  }
+
+  // Preserve the real frame for the next pair even when this frame has no midpoint.
+  PictureBarrier(current, sampled, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                 all, write, copy, VK_ACCESS_2_TRANSFER_READ_BIT);
+  PictureBarrier(framegen_history_.image, VK_IMAGE_LAYOUT_UNDEFINED,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, all, write, copy,
+                 VK_ACCESS_2_TRANSFER_WRITE_BIT);
+  VkImageCopy region{};
+  region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.extent = {extent.width, extent.height, 1};
+  vkCmdCopyImage(cmd_, current, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, framegen_history_.image,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+  PictureBarrier(framegen_history_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, sampled,
+                 copy, VK_ACCESS_2_TRANSFER_WRITE_BIT, compute, sample_read);
+  PictureBarrier(current, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sampled,
+                 copy, VK_ACCESS_2_TRANSFER_READ_BIT, fragment, sample_read);
+  framegen_history_valid_ = true;
+  return draw_midpoint;
+}
+
+bool Backend::QueuePresent(uint32_t index, VkSemaphore ready) {
+  VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+  present.waitSemaphoreCount = 1;
+  present.pWaitSemaphores = &ready;
+  present.swapchainCount = 1;
+  present.pSwapchains = &swapchain_;
+  present.pImageIndices = &index;
+  const VkResult result = vkQueuePresentKHR(queue_, &present);
+  if (result == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
+  if (result == VK_ERROR_OUT_OF_DATE_KHR || (result == VK_SUBOPTIMAL_KHR && kRebuildOnSuboptimal)) {
+    swapchain_dirty_ = true;
+  }
+  return result == VK_SUCCESS || (result == VK_SUBOPTIMAL_KHR && !swapchain_dirty_);
+}
+
+bool Backend::PresentRealFrame(VkDescriptorSet picture, VkExtent2D source, bool upscaled,
+                               float px, float py, float pw, float ph) {
+  WaitFlight();
+  uint32_t index = UINT32_MAX;
+  const VkResult acquired = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX,
+                                                  acquire_sem_, VK_NULL_HANDLE, &index);
+  if (acquired == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
+  if (acquired == VK_ERROR_OUT_OF_DATE_KHR || (acquired == VK_SUBOPTIMAL_KHR && kRebuildOnSuboptimal)) {
+    swapchain_dirty_ = true;
+  }
+  if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) return false;
+  VK_CHECK(vkResetCommandBuffer(cmd_, 0));
+  VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  VK_CHECK(vkBeginCommandBuffer(cmd_, &begin));
+  const VkImage image = sc_images_[index];
+  constexpr auto color = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+  PictureBarrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                 color, 0, color, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+  DrawPresentPicture(index, picture, source, upscaled, px, py, pw, ph);
+  PictureBarrier(image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                 color, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0);
+  VK_CHECK(vkEndCommandBuffer(cmd_));
+  const VkSemaphore ready = framegen_real_semaphores_[index];
+  const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  submit.waitSemaphoreCount = 1;
+  submit.pWaitSemaphores = &acquire_sem_;
+  submit.pWaitDstStageMask = &wait_stage;
+  submit.commandBufferCount = 1;
+  submit.pCommandBuffers = &cmd_;
+  submit.signalSemaphoreCount = 1;
+  submit.pSignalSemaphores = &ready;
+  VK_CHECK(vkResetFences(device_, 1, &slots_[slot_].fence));
+  VK_CHECK(vkQueueSubmit(queue_, 1, &submit, slots_[slot_].fence));
+  slots_[slot_].in_flight = true;
+  return QueuePresent(index, ready);
+}
+
+void Backend::DestroyFramegenImages() {
+  for (FsrImage* image : {&framegen_history_, &framegen_output_}) {
+    if (image->view) vkDestroyImageView(device_, image->view, nullptr);
+    if (image->image) vkDestroyImage(device_, image->image, nullptr);
+    if (image->memory) vkFreeMemory(device_, image->memory, nullptr);
+    *image = {};
+  }
+  framegen_history_valid_ = false;
+  framegen_extent_ = {};
+  framegen_source_view_ = VK_NULL_HANDLE;
+}
+
+void Backend::DestroyFramegen() {
+  if (framegen_pool_) vkDestroyDescriptorPool(device_, framegen_pool_, nullptr);
+  if (framegen_pipeline_) vkDestroyPipeline(device_, framegen_pipeline_, nullptr);
+  if (framegen_layout_) vkDestroyPipelineLayout(device_, framegen_layout_, nullptr);
+  if (framegen_dsl_) vkDestroyDescriptorSetLayout(device_, framegen_dsl_, nullptr);
+  framegen_pool_ = VK_NULL_HANDLE;
+  framegen_pipeline_ = VK_NULL_HANDLE;
+  framegen_layout_ = VK_NULL_HANDLE;
+  framegen_dsl_ = VK_NULL_HANDLE;
+  DestroyFramegenImages();
+}
+
+void Backend::DestroyFramegenSemaphores() {
+  for (auto* list : {&framegen_real_semaphores_, &framegen_mid_semaphores_}) {
+    for (VkSemaphore handle : *list) {
+      if (handle) vkDestroySemaphore(device_, handle, nullptr);
+    }
+    list->clear();
+  }
+}
+
+void Backend::DrawPresentPicture(uint32_t present_index, VkDescriptorSet picture,
+                                 VkExtent2D source, bool upscaled,
+                                 float px, float py, float pw, float ph) {
+  VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+  att.imageView = sc_views_[present_index];
+  att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;  // black bars
+  att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+  ri.renderArea = {{0, 0}, sc_image_extent_};
+  ri.layerCount = 1;
+  ri.colorAttachmentCount = 1;
+  ri.pColorAttachments = &att;
+  vkCmdBeginRendering(cmd_, &ri);
+  const VkViewport pvp = MapViewport(px, py, pw, ph);
+  VkRect2D psc = MapRect(0.0f, 0.0f, float(sc_extent_.width), float(sc_extent_.height));
+  if (!options_.present_stretch && options_.picture_aspect > 0.0f &&
+      options_.aspect_mask_2d && !frame_is_scene_) {
+    // 16:9 band of the picture rectangle; the rest stays black.
+    const float rel = options_.picture_aspect / (16.0f / 9.0f);
+    const float bw = rel > 1.0f ? pw / rel : pw;
+    const float bh = rel < 1.0f ? ph * rel : ph;
+    psc = MapRect(px + (pw - bw) * 0.5f, py + (ph - bh) * 0.5f, bw, bh);
+  }
+  vkCmdSetViewport(cmd_, 0, 1, &pvp);
+  vkCmdSetScissor(cmd_, 0, 1, &psc);
+  vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, present_pipeline_);
+  vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          present_layout_, 0, 1, &picture, 0, nullptr);
+  const float gamma = options_.output_gamma > 0.0f ? options_.output_gamma : 1.0f;
+  struct {
+    float gamma, sharpen, texel_x, texel_y;
+    uint32_t mode;
+    float paper, peak;
+    uint32_t fxaa;
+  } present_pc{gamma,
+               upscaled ? 0.0f : std::clamp(options_.sharpen, 0.0f, 1.0f),
+               1.0f / float(source.width),
+               1.0f / float(source.height),
+               hdr_mode_,
+               options_.hdr_paper_nits,
+               options_.hdr_peak_nits,
+               options_.fxaa ? 1u : 0u};
+  vkCmdPushConstants(cmd_, present_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32,
+                     &present_pc);
+  float present_rot[2];
+  QuarterTurn(present_rot);
+  vkCmdPushConstants(cmd_, present_layout_, VK_SHADER_STAGE_VERTEX_BIT, 32, 8, present_rot);
+  vkCmdDraw(cmd_, 3, 1, 0, 0);
+  DrawOverlay();
+  vkCmdEndRendering(cmd_);
+}
+
 void Backend::PresentRect(float& x, float& y, float& width, float& height) const {
   x = y = 0.0f;
   width = float(sc_extent_.width);
@@ -5857,7 +6204,8 @@ bool Backend::EnsureFsrResources(VkExtent2D extent) {
     DestroyFsrImages();
     for (FsrImage& image : fsr_images_) {
       if (!AllocImage(device_, phys_, extent.width, extent.height, VK_FORMAT_R8G8B8A8_UNORM,
-                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                       &image.image, &image.memory)) {
         return false;
       }
@@ -5982,7 +6330,8 @@ void Backend::DestroyFsr() {
 bool Backend::EnsurePresentResources() {
   if (present_src_ == VK_NULL_HANDLE) {
     if (!AllocImage(device_, phys_, SW(kWidth), SH(kHeight), VK_FORMAT_R8G8B8A8_UNORM,
-                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                     &present_src_, &present_src_mem_)) {
       return false;
     }
@@ -6467,6 +6816,9 @@ void Backend::DrawOverlay() {
 }
 
 void Backend::DestroySwapchain() {
+  DestroyFramegenSemaphores();
+  framegen_history_valid_ = false;
+  framegen_previous_time_ = {};
   for (VkImageView v : sc_views_) {
     if (v) vkDestroyImageView(device_, v, nullptr);
   }
@@ -6505,6 +6857,9 @@ void Renderer::SetCamera(float fov_y, float near_z, float far_z) {
 }
 void Renderer::SetLowEnd(bool crowd, bool half_textures) {
   AsBackend(backend_)->SetLowEnd(crowd, half_textures);
+}
+void Renderer::SetFramegen(bool enabled, uint32_t refresh_hz) {
+  AsBackend(backend_)->SetFramegen(enabled, refresh_hz);
 }
 void Renderer::SetFsr(float scale, float sharpness) {
   AsBackend(backend_)->SetFsr(scale, sharpness);

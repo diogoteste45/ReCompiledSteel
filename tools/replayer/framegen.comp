@@ -1,0 +1,52 @@
+#version 450
+// Estimate symmetric block motion between consecutive frames, then
+// warp and blend at t=0.5. Low-confidence matches fall back to a local blend.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D previousFrame;
+layout(set = 0, binding = 1) uniform sampler2D currentFrame;
+layout(set = 0, binding = 2, rgba8) writeonly uniform image2D midpointFrame;
+shared float matchErrors[25];
+shared vec2 motion;
+shared float confidence;
+
+float luma(sampler2D frame, vec2 uv) {
+    return dot(textureLod(frame, uv, 0).rgb, vec3(0.299, 0.587, 0.114));
+}
+
+void main() {
+    ivec2 size = imageSize(midpointFrame);
+    vec2 texel = 1.0 / vec2(size);
+    uint lane = gl_LocalInvocationIndex;
+    if (lane < 25u) {
+        vec2 center = (vec2(gl_WorkGroupID.xy) * 8.0 + 4.0) * texel;
+        ivec2 offset = ivec2(int(lane % 5u), int(lane / 5u)) * 2 - 4;
+        vec2 delta = vec2(offset) * texel;
+        float error = 0.0;
+        for (int j = -2; j <= 2; j += 2) {
+            for (int i = -2; i <= 2; i += 2) {
+                vec2 p = center + vec2(i, j) * texel;
+                error += abs(luma(previousFrame, p - delta) -
+                             luma(currentFrame, p + delta));
+            }
+        }
+        matchErrors[lane] = error + 0.002 * float(abs(offset.x) + abs(offset.y));
+    }
+    barrier();
+    if (lane == 0u) {
+        uint best = 12u;
+        for (uint candidate = 0u; candidate < 25u; ++candidate) {
+            if (matchErrors[candidate] < matchErrors[best]) best = candidate;
+        }
+        motion = vec2(ivec2(int(best % 5u), int(best / 5u)) * 2 - 4) * texel;
+        confidence = clamp((matchErrors[12] - matchErrors[best]) * 4.0, 0.0, 1.0) *
+                     (1.0 - smoothstep(0.15, 1.0, matchErrors[best]));
+    }
+    barrier();
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, size))) return;
+    vec2 uv = (vec2(pixel) + 0.5) * texel;
+    vec2 offset = confidence * motion;
+    vec3 a = textureLod(previousFrame, uv - offset, 0).rgb;
+    vec3 b = textureLod(currentFrame, uv + offset, 0).rgb;
+    imageStore(midpointFrame, pixel, vec4(mix(a, b, 0.5), 1.0));
+}
