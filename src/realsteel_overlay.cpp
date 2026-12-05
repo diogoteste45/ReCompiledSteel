@@ -176,6 +176,8 @@ const std::vector<Setting>& Settings() {
        {{"30", "30"}, {"60", "60"}, {"90", "90"}, {"120", "120"}}},
       {"Display", "Gamma", "realsteel_native_gamma", Kind::kSlider, "1.28",
        "Lower is brighter. 1.28 is the original look.", {}, 0.80f, 1.80f},
+      {"Graphics", "Zandatsu optimizations", "realsteel_zandatsu_optimizations", Kind::kToggle,
+       "false", "Fold full-pass clears into Vulkan load operations and skip redundant render state work."},
       {"Graphics", "Frame generation", "realsteel_framegen", Kind::kToggle, "false",
        "Interpolate an extra frame between consecutive rendered frames. Adds display latency."},
       {"Graphics", "FSR 1.0", "realsteel_fsr_mode", Kind::kChoice, "off",

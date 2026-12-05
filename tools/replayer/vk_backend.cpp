@@ -363,6 +363,7 @@ class Backend {
   bool RunFsr(VkExtent2D extent);
   void DestroyFsrImages();
   void DestroyFsr();
+  bool zandatsu_optimizations_ = false;
   bool framegen_enabled_ = false;
   bool framegen_failed_ = false;
   bool framegen_history_valid_ = false;
@@ -652,6 +653,7 @@ class Backend {
       texture_reload_ = true;  // the heap is rebuilt at the next frame
     }
   }
+  void SetZandatsuOptimizations(bool enabled) { zandatsu_optimizations_ = enabled; }
   void SetFramegen(bool enabled, uint32_t refresh_hz) {
     framegen_refresh_hz_ = refresh_hz;
     if (framegen_enabled_ == enabled) return;
@@ -2987,6 +2989,8 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
   RtEntry* last_draw_rt = final_rt;  // presented surface = last drawn into
   if (final_rt == nullptr) return false;
 
+  VkPipeline bound_draw_pipeline = VK_NULL_HANDLE;
+  VkDeviceSize shared_zero_stream = VkDeviceSize(-1);
   uint32_t pass_area_w = 0, pass_area_h = 0;  // the open pass's render area (guest px)
   auto set_viewport = [&]() {
     const float fx = float(out_w_) / float(kWidth);
@@ -3191,17 +3195,33 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
       pass_area_h = options_.full_render_area ? cur_rt->height : cur_rt->used_h;
       rendering.renderArea = {{0, 0}, {SW(pass_area_w), SH(pass_area_h)}};
     }
+    // Zandatsu renut/0027: fuse a pre-draw clear into attachment load ops when
+    // the viewport clear covers the same pixels as the entire rendering area.
+    uint32_t remaining_clear = pending_clear_flags;
+    if (zandatsu_optimizations_ && pending_clear && vp_x == 0 && vp_y == 0 &&
+        vp_w >= pass_area_w && vp_h >= pass_area_h) {
+      if (remaining_clear & 0x0fu) {
+        color_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        color_att.clearValue.color = pending_clear_color;
+        remaining_clear &= ~0x0fu;
+      }
+      if (remaining_clear & 0x30u) {
+        depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        remaining_clear &= ~0x30u;
+      }
+    }
     rendering.layerCount = 1;
     rendering.colorAttachmentCount = 1;
     rendering.pColorAttachments = &color_att;
     rendering.pDepthAttachment = &depth_att;
     if (gpu_profiling_ && gpu_used_[slot_] != 0) GpuStamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
     vkCmdBeginRendering(cmd_, &rendering);
+    bound_draw_pipeline = VK_NULL_HANDLE;
     rendering_active = true;
     cur_rt->cleared_once = true;
     set_viewport();
     if (pending_clear) {
-      clear_viewport_rect(pending_clear_flags, pending_clear_color);
+      clear_viewport_rect(remaining_clear, pending_clear_color);
       pending_clear = false;
     }
   };
@@ -4186,7 +4206,10 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
     }
     last_draw_rt = cur_rt;
     ++draws_in_pass;
-    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    if (!zandatsu_optimizations_ || pipeline != bound_draw_pipeline) {
+      vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+      bound_draw_pipeline = pipeline;
+    }
     const uint32_t push[3] = {uint32_t(vs_at), uint32_t(ps_at), uint32_t(sh_at)};
     vkCmdPushConstants(cmd_, pipeline_layout_,
                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -4194,9 +4217,15 @@ bool Backend::RenderFrame(const FrameData& frame, std::vector<uint8_t>& rgba,
     const VkDeviceSize vb_offset = vb_at;
     vkCmdBindVertexBuffers(cmd_, 0, 1, &arena_, &vb_offset);
     if (!vs->zero_inputs.empty()) {
-      const VkDeviceSize zero_at = Alloc(16, 16);
+      VkDeviceSize zero_at = shared_zero_stream;
+      if (zero_at == VkDeviceSize(-1)) {
+        zero_at = Alloc(16, 16);
+        if (zero_at != VkDeviceSize(-1)) {
+          std::memset(arena_ptr_ + zero_at, 0, 16);
+          if (zandatsu_optimizations_) shared_zero_stream = zero_at;
+        }
+      }
       if (zero_at != VkDeviceSize(-1)) {
-        std::memset(arena_ptr_ + zero_at, 0, 16);
         vkCmdBindVertexBuffers(cmd_, 1, 1, &arena_, &zero_at);
       }
     }
@@ -6857,6 +6886,9 @@ void Renderer::SetCamera(float fov_y, float near_z, float far_z) {
 }
 void Renderer::SetLowEnd(bool crowd, bool half_textures) {
   AsBackend(backend_)->SetLowEnd(crowd, half_textures);
+}
+void Renderer::SetZandatsuOptimizations(bool enabled) {
+  AsBackend(backend_)->SetZandatsuOptimizations(enabled);
 }
 void Renderer::SetFramegen(bool enabled, uint32_t refresh_hz) {
   AsBackend(backend_)->SetFramegen(enabled, refresh_hz);

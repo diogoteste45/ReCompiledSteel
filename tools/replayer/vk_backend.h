@@ -265,6 +265,7 @@ class Renderer {
   // Picture quality settings that may change while running (same thread as
   // Render): the game's multisampling on/off, anisotropic filtering level
   // (1 = off) and present sharpening (0-1).
+  void SetZandatsuOptimizations(bool enabled);
   void SetFramegen(bool enabled, uint32_t refresh_hz);
   void SetFsr(float scale, float sharpness);
   void SetQuality(bool msaa, uint32_t anisotropy, float sharpen);
